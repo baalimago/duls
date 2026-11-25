@@ -112,7 +112,7 @@ func TestParseDefaults(t *testing.T) {
 	if err := c.Parse(nil); err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	want := app.Request{Mode: 1, Refresh: 15 * time.Minute, Timeout: 2 * time.Second}
+	want := app.Request{Mode: 1, Refresh: 7 * 24 * time.Hour, Timeout: 2 * time.Second}
 	if got := c.Request(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Request = %+v, want %+v", got, want)
 	}

@@ -22,9 +22,8 @@ func RunOnTTY(t *testing.T, dir string, cols int, args ...string) Result {
 	return RunOnTTYEnv(t, dir, cols, nil, args...)
 }
 
-// RunVisual runs duls on a pseudo-terminal and returns the answer as its
-// layout text: the frame erased, the strip and its blank line dropped, every
-// escape byte gone, and every row box turned back into its margin (Layout).
+// RunVisual runs duls on a pseudo-terminal and returns the size view of the
+// answer as text (Layout).
 func RunVisual(t *testing.T, dir string, cols int, args ...string) Result {
 	t.Helper()
 	return RunVisualEnv(t, dir, cols, nil, args...)
@@ -42,6 +41,33 @@ func RunVisualEnv(t *testing.T, dir string, cols int, env []string, args ...stri
 // RunOnTTYEnv runs duls on a pseudo-terminal with env over the sanitized
 // environment.
 func RunOnTTYEnv(t *testing.T, dir string, cols int, env []string, args ...string) Result {
+	t.Helper()
+	return runOnTTY(t, dir, cols, env, nil, args...)
+}
+
+// RunOnTTYInterrupted runs duls on a pseudo-terminal and sends it one SIGINT
+// when its first bytes arrive: a frame on the terminal proves the run is
+// under way and its handler installed.
+func RunOnTTYInterrupted(t *testing.T, dir string, cols int, args ...string) Result {
+	t.Helper()
+	return runOnTTY(t, dir, cols, nil, func(cmd *exec.Cmd, _ *os.File) {
+		_ = cmd.Process.Signal(os.Interrupt)
+	}, args...)
+}
+
+// RunOnTTYTyping runs duls on a pseudo-terminal and types keys into it when
+// its first bytes arrive, as a person pressing a key while the frame is live.
+// Whatever the terminal echoes lands in the captured stream.
+func RunOnTTYTyping(t *testing.T, dir string, cols int, keys string, args ...string) Result {
+	t.Helper()
+	return runOnTTY(t, dir, cols, nil, func(_ *exec.Cmd, master *os.File) {
+		_, _ = master.WriteString(keys)
+	}, args...)
+}
+
+// runOnTTY runs duls on a pseudo-terminal; first, when set, runs once when
+// duls's first bytes arrive.
+func runOnTTY(t *testing.T, dir string, cols int, env []string, first func(*exec.Cmd, *os.File), args ...string) Result {
 	t.Helper()
 	master, slave := openPTY(t)
 	defer master.Close()
@@ -83,6 +109,9 @@ func RunOnTTYEnv(t *testing.T, dir string, cols int, env []string, args ...strin
 		for {
 			n, err := master.Read(buf)
 			if n > 0 {
+				if first != nil && b.Len() == 0 {
+					first(cmd, master)
+				}
 				b.Write(buf[:n])
 			}
 			if err != nil {

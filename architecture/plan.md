@@ -11,7 +11,7 @@ ordered, or how shares and the peek column are computed.
 
 | File | Purpose |
 |------|---------|
-| `internal/plan/plan.go` | `Planner`, `Plan`, `View`, `Entry`, `Item`, `Totals`, `TypeShare`, `RoleShare`, `roleShares`, `Measured`, `Kind`, `Entries`, `Children`, `Palette`, `tree`, `row`, `group`, `totals`. |
+| `internal/plan/plan.go` | `Planner`, `Plan`, `View`, `Entry`, `Item`, `Totals`, `TypeShare`, `RoleShare`, `roleShares`, `Measured`, `Kind`, `Entries`, `Children`, `Palette`, `Share`, `tree`, `row`, `group`, `totals`. |
 | `internal/scan/walk.go` | `Snapshot`, `Dir`, `Child`, `Stop`: the facts the planner reads. |
 | `internal/measure/measure.go` | `Result`, which the caller maps to `Measured`. |
 | `internal/app/run.go` | The one caller: it maps `Snapshot` and `Result` to `Plan`. |
@@ -41,7 +41,9 @@ total its subtree holds; a file's size is its own `st_size`. Ties break by
 name, so the order is total and the view is deterministic.
 
 `Share` is the rounded percentage of the view's bytes:
-`(200*part + whole) / (2*whole)`. It renders `<1%` when it rounds to zero.
+`(200*part + whole) / (2*whole)`, and 0 when the whole is not positive. It
+renders `<1%` when it rounds to zero. The function `plan.Share` is the one
+rounding; the encoder applies it to phase 3's kind shares too.
 
 ## Promotion and folding
 

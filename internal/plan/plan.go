@@ -72,6 +72,14 @@ type Totals struct {
 	Unknown        int
 	Unreadable     int
 	UnreadableDirs int
+	// ChangedDirs counts the directories the count found changed since the
+	// walk (gone, refused, swapped, or with other entries); their files are
+	// in Unknown (architecture/measure.md).
+	ChangedDirs int
+	// IOErrors counts the entries the run skipped for an I/O error (EIO, a
+	// failing disk), apart from the permission refusals. While it is above
+	// zero no total is exact (architecture/errors.md).
+	IOErrors int
 	// OtherFilesystems counts the directories the walk left because another
 	// filesystem is mounted there. Their subtrees hold no fact, so every total
 	// above one is a lower bound.
@@ -125,15 +133,17 @@ type View struct {
 
 // Measured is what the count phase proved.
 type Measured struct {
-	Lines      map[string]int64
-	Total      int64
-	Measured   int
-	Skipped    int
-	Unknown    int
-	Unreadable int
-	Reused     int
-	Roles      [role.Count]role.Tally
-	Stopped    scan.Stop
+	Lines       map[string]int64
+	Total       int64
+	Measured    int
+	Skipped     int
+	Unknown     int
+	Unreadable  int
+	ChangedDirs int
+	IOErrors    int
+	Reused      int
+	Roles       [role.Count]role.Tally
+	Stopped     scan.Stop
 }
 
 // Planner chooses the rows of one view.
@@ -166,8 +176,9 @@ type Planner interface {
 	//     another filesystem, or any phase stopped. Totals.Stopped and
 	//     Totals.StoppedPhase name the phase that stopped, the walk first.
 	//     Totals.BytesExact is false when the walk stopped, a refused directory
-	//     left a subtree open, another filesystem was left unentered, or the size
-	//     of a file was refused, and Totals.UnreadableDirs and
+	//     left a subtree open, another filesystem was left unentered, the size
+	//     of a file was refused, or an I/O error skipped an entry
+	//     (Totals.IOErrors), and Totals.UnreadableDirs and
 	//     Totals.OtherFilesystems count those directories. Rows whose subtree
 	//     contains a Frontier path are lower bounds, a file row is exact because
 	//     it states its own bytes, and a folded row is a lower bound when one of
@@ -344,7 +355,7 @@ func (t *tree) entry(r row, s scan.Snapshot, m Measured) Entry {
 		Bytes: r.bytes,
 		Exact: exact,
 		Lines: -1,
-		Share: share(r.bytes, s.Bytes),
+		Share: Share(r.bytes, s.Bytes),
 		Color: color(topLevel(r.path)),
 	}
 	if !r.dir {
@@ -407,7 +418,7 @@ func totals(s scan.Snapshot, m Measured) Totals {
 		stopped, phase = m.Stopped, scan.PhaseCount
 	}
 	complete := s.Stopped == scan.StopNone && s.UnreadableDirs == 0 &&
-		s.OtherFilesystems == 0 && s.Unreadable == 0
+		s.OtherFilesystems == 0 && s.Unreadable == 0 && s.IOErrors+m.IOErrors == 0
 	device := s.Filesystem
 	if complete {
 		device = nil
@@ -424,6 +435,8 @@ func totals(s scan.Snapshot, m Measured) Totals {
 		Unknown:        m.Unknown,
 		Unreadable:     unreadable,
 		UnreadableDirs: s.UnreadableDirs,
+		ChangedDirs:    m.ChangedDirs,
+		IOErrors:       s.IOErrors + m.IOErrors,
 		// The walk left another filesystem unentered, so every total it holds
 		// is a lower bound of the tree below the root.
 		OtherFilesystems: s.OtherFilesystems,
@@ -448,7 +461,7 @@ func roleShares(census [role.Count]int, proof [role.Count]role.Tally, lines int6
 		}
 		rs := RoleShare{Role: role.Role(r), Files: files, Lines: -1, Skipped: proof[r].Skipped}
 		if proof[r].Files > 0 {
-			rs.Lines, rs.Share = proof[r].Lines, share(proof[r].Lines, lines)
+			rs.Lines, rs.Share = proof[r].Lines, Share(proof[r].Lines, lines)
 		}
 		shares = append(shares, rs)
 	}
@@ -467,7 +480,7 @@ func typeShares(census map[string]int, files int) ([]TypeShare, int) {
 	}
 	shares := make([]TypeShare, 0, len(census))
 	for ext, count := range census {
-		shares = append(shares, TypeShare{Ext: ext, Files: count, Share: share(int64(count), int64(files))})
+		shares = append(shares, TypeShare{Ext: ext, Files: count, Share: Share(int64(count), int64(files))})
 	}
 	slices.SortFunc(shares, func(a, b TypeShare) int {
 		if a.Files != b.Files {
@@ -500,11 +513,13 @@ func foldedEntry(groups []group, s scan.Snapshot) Entry {
 			e.Exact = false
 		}
 	}
-	e.Share = share(e.Bytes, s.Bytes)
+	e.Share = Share(e.Bytes, s.Bytes)
 	return e
 }
 
-func share(part, whole int64) int {
+// Share is part as a rounded percentage of whole, and 0 when whole is not
+// positive: the one rounding every share in a view and its document uses.
+func Share(part, whole int64) int {
 	if whole <= 0 {
 		return 0
 	}

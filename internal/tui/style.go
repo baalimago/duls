@@ -72,15 +72,26 @@ func IsTerminal(out io.Writer) bool {
 // Width is out's width in columns, or 0 when it has none: a stream
 // without a file descriptor, or a device that reports no size.
 func Width(out io.Writer) int {
+	w, _ := size(out)
+	return w
+}
+
+// Height is out's height in rows, or 0 when it has none, as Width.
+func Height(out io.Writer) int {
+	_, h := size(out)
+	return h
+}
+
+func size(out io.Writer) (int, int) {
 	f, ok := out.(interface{ Fd() uintptr })
 	if !ok {
-		return 0
+		return 0, 0
 	}
-	w, _, err := term.GetSize(int(f.Fd()))
+	w, h, err := term.GetSize(int(f.Fd()))
 	if err != nil {
-		return 0
+		return 0, 0
 	}
-	return w
+	return w, h
 }
 
 // hue is one palette colour in both depths.
@@ -107,6 +118,15 @@ var segmentHues = []hue{
 	{basic: "\x1b[94m", true: "\x1b[38;2;150;170;255m"},
 }
 
+// The phase line's hues and the bars' neutral accent.
+var (
+	accentHue  = hue{basic: "\x1b[37m", true: "\x1b[38;2;150;160;175m"}
+	workingHue = hue{basic: "\x1b[36m", true: "\x1b[38;2;80;200;230m"}
+	doneHue    = hue{basic: "\x1b[32m", true: "\x1b[38;2;60;170;100m"}
+	flashHue   = hue{basic: "\x1b[92m", true: "\x1b[38;2;120;255;140m"}
+	cutHue     = hue{basic: "\x1b[33m", true: "\x1b[38;2;235;190;60m"}
+)
+
 // Segment paints t in the i-th colour of a strip, wrapping after the last.
 func (s Style) Segment(i int, t string) string {
 	return s.hue(t, segmentHues[i%len(segmentHues)])
@@ -114,6 +134,22 @@ func (s Style) Segment(i int, t string) string {
 
 // Dim paints secondary detail.
 func (s Style) Dim(t string) string { return s.code(t, codeDim) }
+
+// Accent paints phase 3's kind bars: one neutral hue, never a strip colour,
+// so a bar is never read as an entry.
+func (s Style) Accent(t string) string { return s.hue(t, accentHue) }
+
+// Working paints the spinner of the phase that runs.
+func (s Style) Working(t string) string { return s.hue(t, workingHue) }
+
+// Done paints a finished phase.
+func (s Style) Done(t string) string { return s.hue(t, doneHue) }
+
+// Flash paints a phase in the moment it finished.
+func (s Style) Flash(t string) string { return s.code(s.hue(t, flashHue), codeBold) }
+
+// Cut paints a phase a deadline or an interrupt stopped.
+func (s Style) Cut(t string) string { return s.hue(t, cutHue) }
 
 // Bold paints what the reader must check.
 func (s Style) Bold(t string) string { return s.code(t, codeBold) }

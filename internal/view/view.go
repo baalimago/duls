@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/baalimago/duls/internal/plan"
 	"github.com/baalimago/duls/internal/scan"
@@ -59,7 +58,8 @@ type Renderer interface {
 	//   - A footer follows the rows when the view is partial, records were reused,
 	//     an exclude pattern was given, or any skipped, unknown, unreadable,
 	//     refused-directory or other-filesystem count is nonzero. It names the
-	//     stopped phase and limit when partial, the files the count never
+	//     stopped phase and its cause when partial, with the limit for a
+	//     deadline, the files the count never
 	//     dispatched, the counts, and the cache token when records were reused;
 	//     it states the root's device usage when the plan carries it, because
 	//     that is what df reports and the rows are a part of it. It never prints
@@ -75,6 +75,22 @@ type Renderer interface {
 	//     footer is printed, so a frame states no fact the run has not proved.
 	//     (Lines.10, I3, I12)
 	Lines(v plan.View, opts Options) []string
+
+	// PhaseLine renders the first line of the visual form: each phase as a
+	// dim `·` while it waits, a spinner frame and its running time while it
+	// works, a `✓` and its time once done (bright for a moment after it
+	// finished), and a `◐`, its time and its cause once cut. Elapsed time
+	// appears here and nowhere else. The line fits the width: finished phases
+	// drop their times before anything is cut (architecture/view.md).
+	PhaseLine(phases []Phase, frame int, opts Options) string
+
+	// Sections renders phase 3 below the view, after a blank line: the pass's
+	// accounting, one bar per kind in the neutral accent, sized by the kind's
+	// inspected bytes over the walk's bytes, the hot line when the ranking is
+	// known, then after a blank line at most 8 notes. Below 80 columns the
+	// extensions and the locations are dropped before anything is cut. It is
+	// empty when phase 3 did not run (architecture/view.md).
+	Sections(c Content, opts Options) []string
 }
 
 // New returns the renderer.
@@ -173,12 +189,12 @@ type columns struct {
 }
 
 func layoutOf(rows []display, width, indent int) columns {
-	cols := columns{name: utf8.RuneCountInString("entry"), files: filesCol, size: sizeCol, share: shareCol}
+	cols := columns{name: tui.Cells("entry"), files: filesCol, size: sizeCol, share: shareCol}
 	for _, row := range rows {
-		cols.name = max(cols.name, utf8.RuneCountInString(row.name))
-		cols.files = max(cols.files, utf8.RuneCountInString(row.files))
-		cols.size = max(cols.size, utf8.RuneCountInString(row.size))
-		cols.share = max(cols.share, utf8.RuneCountInString(row.share))
+		cols.name = max(cols.name, tui.Cells(row.name))
+		cols.files = max(cols.files, tui.Cells(row.files))
+		cols.size = max(cols.size, tui.Cells(row.size))
+		cols.share = max(cols.share, tui.Cells(row.share))
 	}
 	fixed := cols.files + cols.size + cols.share + 4
 	cols.name = min(cols.name+1, max(4, width-indent-fixed-peekFloor))
@@ -203,7 +219,7 @@ func rowLine(row display, cols columns, style tui.Style) string {
 }
 
 func totalsLine(t plan.Totals, bytes, provisional bool) string {
-	complete := (t.Stopped == scan.StopNone || t.StoppedPhase != scan.PhaseWalk) && t.UnreadableDirs == 0 && t.OtherFilesystems == 0
+	complete := (t.Stopped == scan.StopNone || t.StoppedPhase != scan.PhaseWalk) && t.UnreadableDirs == 0 && t.OtherFilesystems == 0 && t.IOErrors == 0
 	files := mark(siCount(int64(t.Files))+" "+unit(t.Files, "file", "files"), complete)
 	size := mark(byteSize(t.Bytes, bytes), t.BytesExact)
 	var lines string
@@ -221,7 +237,7 @@ func typesLine(t plan.Totals, width int) string {
 	}
 	items := make([]string, 0, len(t.Types)+1)
 	for _, share := range t.Types {
-		items = append(items, fmt.Sprintf("%d%% %s", share.Share, typeName(share.Ext)))
+		items = append(items, percent(share.Share, int64(share.Files))+" "+typeName(share.Ext))
 	}
 	if t.TypesMore > 0 {
 		items = append(items, fmt.Sprintf("+%s more", siCount(int64(t.TypesMore))))
@@ -261,7 +277,7 @@ func footerLines(t plan.Totals, limit time.Duration, width int, bytes bool) []st
 		switch {
 		case current == "":
 			current = part
-		case utf8.RuneCountInString(current)+3+utf8.RuneCountInString(part) <= room:
+		case tui.Cells(current)+3+tui.Cells(part) <= room:
 			current += " · " + part
 		default:
 			lines = append(lines, cut(current, room))
@@ -281,8 +297,8 @@ func footerParts(t plan.Totals, limit time.Duration, bytes bool) []string {
 		if t.StoppedPhase == scan.PhaseCount {
 			phase = "count"
 		}
-		partial := "partial: " + phase + " deadline"
-		if limit > 0 {
+		partial := "partial: " + phase + " " + t.Stopped.String()
+		if t.Stopped == scan.StopDeadline && limit > 0 {
 			partial += " " + limit.String()
 		}
 		parts = append(parts, partial)
@@ -301,6 +317,12 @@ func footerParts(t plan.Totals, limit time.Duration, bytes bool) []string {
 	}
 	if t.UnreadableDirs > 0 {
 		parts = append(parts, "unreadable dirs "+siCount(int64(t.UnreadableDirs)))
+	}
+	if t.IOErrors > 0 {
+		parts = append(parts, "io errors "+siCount(int64(t.IOErrors)))
+	}
+	if t.ChangedDirs > 0 {
+		parts = append(parts, "changed dirs "+siCount(int64(t.ChangedDirs)))
 	}
 	if t.OtherFilesystems > 0 {
 		parts = append(parts, "other filesystems "+siCount(int64(t.OtherFilesystems)))
@@ -466,22 +488,33 @@ func clampWidth(width int) int {
 }
 
 func pad(s string, width int) string {
-	return s + strings.Repeat(" ", max(0, width-utf8.RuneCountInString(s)))
+	return s + strings.Repeat(" ", max(0, width-tui.Cells(s)))
 }
 
 func right(s string, width int) string {
-	return strings.Repeat(" ", max(0, width-utf8.RuneCountInString(s))) + s
+	return strings.Repeat(" ", max(0, width-tui.Cells(s))) + s
 }
 
+// cut shortens s to width display cells and ends it with `…`; a wide rune
+// that would straddle the edge is left out (architecture/tui.md).
 func cut(s string, width int) string {
 	if width < 1 {
 		return ""
 	}
-	runes := []rune(s)
-	if len(runes) <= width {
+	if tui.Cells(s) <= width {
 		return s
 	}
-	return string(runes[:width-1]) + "…"
+	var b strings.Builder
+	used := 0
+	for _, r := range s {
+		w := tui.RuneCells(r)
+		if used+w > width-1 {
+			break
+		}
+		b.WriteRune(r)
+		used += w
+	}
+	return b.String() + "…"
 }
 
 func unit(n int, one, many string) string {

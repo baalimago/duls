@@ -71,3 +71,37 @@ func openPTY(t *testing.T) (master, slave *os.File) {
 	}
 	return master, slave
 }
+
+// TestHoldEchoSilencesTypedKeysUntilReleased proves the frame's terminal stops
+// echoing typed keys while held, gets its echo back on release, once, and that
+// a stream that is not a terminal is left alone.
+func TestHoldEchoSilencesTypedKeysUntilReleased(t *testing.T) {
+	master, slave := openPTY(t)
+	defer master.Close()
+	defer slave.Close()
+	echo := func() uint32 {
+		termios, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return termios.Lflag & unix.ECHO
+	}
+	if echo() == 0 {
+		t.Fatal("a fresh pseudo-terminal does not echo")
+	}
+	release := HoldEcho(slave)
+	if echo() != 0 {
+		t.Fatal("the held terminal still echoes")
+	}
+	release()
+	release()
+	if echo() == 0 {
+		t.Fatal("the released terminal does not echo")
+	}
+	file, err := os.CreateTemp(t.TempDir(), "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	HoldEcho(file)()
+}

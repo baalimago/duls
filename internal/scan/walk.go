@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/baalimago/duls/internal/role"
@@ -68,15 +69,43 @@ type WalkOptions struct {
 	Workers int
 	Buffer  int
 	Nice    int
+	// Lstat stats a directory or an entry; nil is os.Lstat. Tests inject an
+	// I/O error through it.
+	Lstat func(string) (fs.FileInfo, error)
 }
 
-// Stop names why a walk ended before it finished.
+// Stop names why a phase ended before it finished: the cause is a fact of the
+// run, and every phase states it the same way (architecture/scan.md).
 type Stop uint8
 
 const (
-	StopNone     Stop = iota // the walk finished
-	StopDeadline             // the run's deadline cut the walk
+	StopNone      Stop = iota // the phase finished
+	StopDeadline              // the run's deadline cut the phase
+	StopInterrupt             // an interrupt ended the run's context
 )
+
+var stopNames = [...]string{"none", "deadline", "interrupt"}
+
+func (s Stop) String() string {
+	if int(s) >= len(stopNames) {
+		return "stop"
+	}
+	return stopNames[s]
+}
+
+// StopOf names why ctx ended: StopNone while it is live, StopDeadline for a
+// spent deadline, and StopInterrupt for any other end, which only an
+// interrupt causes in a run.
+func StopOf(ctx context.Context) Stop {
+	switch err := ctx.Err(); {
+	case err == nil:
+		return StopNone
+	case errors.Is(err, context.DeadlineExceeded):
+		return StopDeadline
+	default:
+		return StopInterrupt
+	}
+}
 
 // Witness proves a fact about a file or a directory.
 type Witness struct {
@@ -113,7 +142,9 @@ type Dir struct {
 // lowercased with its dot, and "" for a name without one; the counts sum to
 // Files. Roles counts the same files by their role (architecture/role.md) and
 // sums to Files too. Unreadable counts regular files whose permission was
-// refused, UnreadableDirs counts the directories whose listing was refused, and
+// refused, UnreadableDirs counts the directories whose listing was refused,
+// IOErrors counts the entries below the root skipped for an I/O error (EIO),
+// whose directories are in Frontier, and
 // OtherFilesystems counts the directories the walk left because another
 // filesystem is mounted there. Excluded counts the directories and regular
 // files an exclude pattern left out, and Exclude holds the patterns in the
@@ -129,6 +160,7 @@ type Snapshot struct {
 	Bytes            int64
 	Unreadable       int
 	UnreadableDirs   int
+	IOErrors         int
 	OtherFilesystems int
 	Excluded         int
 	Exclude          []string
@@ -192,17 +224,23 @@ type Walker interface {
 	//     inside a directory breaks by name. (Walk.4, I17)
 	//   - Kids holds at most the six largest children by bytes, ties by name,
 	//     and no per-file value survives the walk. (Walk.5, I21)
-	//   - context.DeadlineExceeded returns the facts held, Stopped set, and a
-	//     nil error; the files and bytes counted inside a directory the cut left
-	//     open stay in the totals as lower bounds. context.Canceled returns a
-	//     wrapped error and no snapshot. (Walk.6, I11)
-	//   - A directory that cannot be read, a child that cannot be stat'ed, or a
-	//     root that is not a directory returns a wrapped error and no snapshot.
-	//     A directory below the root whose listing is refused for permission is
-	//     not a failure: it stays open in Frontier, is counted in
-	//     UnreadableDirs, and the walk continues. Permission refusal for a
-	//     regular file keeps its file and byte facts and increments Unreadable;
-	//     no other error is classified as permission. (Walk.7, I24)
+	//   - Any end of ctx returns the facts held, Stopped set to StopOf(ctx),
+	//     and a nil error: a spent deadline and an interrupt are both a cut.
+	//     The files and bytes counted inside a directory the cut left open stay
+	//     in the totals as lower bounds. (Walk.6, I11)
+	//   - A directory below the root that vanished, or was swapped for a file
+	//     or a symlink, since its parent was listed is abandoned: it adds no
+	//     fact and the walk continues; a child entry that vanished before its
+	//     stat is skipped. A directory below the root whose stat or listing is
+	//     refused for permission is not a failure: it stays open in Frontier,
+	//     is counted in UnreadableDirs, and the walk continues. Permission
+	//     refusal for a regular file keeps its file and byte facts and
+	//     increments Unreadable. An entry below the root whose stat or listing
+	//     fails with EIO is skipped and counted in IOErrors, and its directory
+	//     stays open in Frontier, so every total above it is a lower bound. Any
+	//     other stat or listing failure, and any failure at the root or a root
+	//     that is not a directory, returns a wrapped error and no snapshot.
+	//     (Walk.7, I24)
 	//   - Every goroutine it started has exited before it returns. (Walk.8, I19)
 	//   - A root named through a symlink is resolved before the walk starts, and
 	//     hidden entries are skipped unless All is true; only regular files
@@ -261,17 +299,18 @@ func newWalk(root string, dev uint64, opts WalkOptions, sink Sink) *walk {
 	return w
 }
 
-// run walks the tree and returns its fact set.
+// run walks the tree and returns its fact set; an end of ctx is a cut, and
+// its cause is the snapshot's Stopped.
 func (w *walk) run(ctx context.Context) (Snapshot, error) {
-	ctx, cancel := context.WithCancel(ctx)
+	inner, cancel := context.WithCancel(ctx)
 	w.cancel = cancel
 	defer cancel()
-	if err := w.walk(ctx); err != nil {
+	if err := w.walk(inner); err != nil {
 		return Snapshot{}, err
 	}
 	stopped := StopNone
 	if !w.rootNode.done {
-		stopped = StopDeadline
+		stopped = StopOf(ctx)
 	}
 	return w.snapshot(stopped), nil
 }
@@ -318,6 +357,10 @@ type walk struct {
 	refMu   sync.Mutex
 	refused []string
 
+	ioMu     sync.Mutex
+	ioDirs   []string
+	ioErrors int
+
 	fsMu    sync.Mutex
 	foreign []string
 
@@ -346,13 +389,7 @@ func (w *walk) walk(ctx context.Context) error {
 		}
 		level = w.band(ctx, level)
 	}
-	if err := w.failure(); err != nil {
-		return err
-	}
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return fmt.Errorf("scan: walk: %w", context.Canceled)
-	}
-	return nil
+	return w.failure()
 }
 
 func (w *walk) failure() error {
@@ -405,26 +442,21 @@ func (w *walk) band(ctx context.Context, level []*dirNode) []*dirNode {
 
 func (w *walk) list(ctx context.Context, node *dirNode, next *[]*dirNode) error {
 	path := w.abs(node.path)
-	info, err := os.Lstat(path)
+	info, err := w.lstat(path)
+	if err == nil && !info.IsDir() {
+		err = fmt.Errorf("scan: stat %s: %w: %s", path, ErrChanged, info.Mode().Type())
+	}
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) && node.path != "" {
-			w.abandon(node)
-			return nil
-		}
-		return fmt.Errorf("scan: stat %s: %w", path, err)
+		return w.lost(node, path, err)
 	}
 	witness := WitnessOf(info)
 	if node.path != "" && w.dev != 0 && witness.Dev != w.dev {
 		w.elsewhere(node)
 		return nil
 	}
-	entries, err := os.ReadDir(path)
+	entries, err := readDir(path)
 	if err != nil {
-		if errors.Is(err, fs.ErrPermission) && node.path != "" {
-			w.refuse(node)
-			return nil
-		}
-		return fmt.Errorf("scan: read %s: %w", path, err)
+		return w.lost(node, path, err)
 	}
 	w.markListed(node, witness)
 	var got gathered
@@ -450,8 +482,12 @@ func (w *walk) list(ctx context.Context, node *dirNode, next *[]*dirNode) error 
 			continue
 		}
 		childPath := w.abs(rel)
-		entryInfo, err := entry.Info()
+		entryInfo, err := w.lstat(childPath)
 		if err != nil {
+			if errors.Is(err, syscall.EIO) {
+				w.ioError(node.path)
+				continue
+			}
 			if errors.Is(err, fs.ErrPermission) && entry.Type().IsRegular() {
 				got.refuse(name, role.Of(rel))
 				if got.files%progressStride == 0 {
@@ -460,7 +496,7 @@ func (w *walk) list(ctx context.Context, node *dirNode, next *[]*dirNode) error 
 				}
 				continue
 			}
-			if errors.Is(err, fs.ErrNotExist) {
+			if vanished(err) {
 				continue
 			}
 			return fmt.Errorf("scan: stat %s: %w", childPath, err)
@@ -482,6 +518,43 @@ func (w *walk) list(ctx context.Context, node *dirNode, next *[]*dirNode) error 
 
 // refuse records a directory whose listing was refused: the subtree stays open
 // in the frontier, is counted, and holds no fact (architecture/scan.md).
+// lost settles a directory below the root that the walk could not list: one
+// that vanished, or was swapped for a file or a symlink since its parent was
+// listed, is abandoned; a refused one is abandoned and declared. Anything
+// else, and any failure at the root, is the walk's error.
+func (w *walk) lost(node *dirNode, path string, err error) error {
+	switch {
+	case node.path != "" && vanished(err):
+		w.abandon(node)
+		return nil
+	case node.path != "" && errors.Is(err, fs.ErrPermission):
+		w.refuse(node)
+		return nil
+	case node.path != "" && errors.Is(err, syscall.EIO):
+		w.ioError(node.path)
+		w.abandon(node)
+		return nil
+	}
+	return fmt.Errorf("scan: read %s: %w", path, err)
+}
+
+// ioError counts an entry an I/O error (EIO) made the walk skip, and leaves the
+// directory that held it, or that could not be listed, open, so every total
+// above it is a lower bound (architecture/scan.md).
+func (w *walk) ioError(dir string) {
+	w.ioMu.Lock()
+	w.ioErrors++
+	w.ioDirs = append(w.ioDirs, dir)
+	w.ioMu.Unlock()
+}
+
+func (w *walk) lstat(path string) (fs.FileInfo, error) {
+	if w.opts.Lstat != nil {
+		return w.opts.Lstat(path)
+	}
+	return os.Lstat(path)
+}
+
 func (w *walk) refuse(node *dirNode) {
 	w.refMu.Lock()
 	w.refused = append(w.refused, node.path)
@@ -680,11 +753,17 @@ func (w *walk) snapshot(stopped Stop) Snapshot {
 	frontier = append(frontier, w.foreign...)
 	otherFilesystems := len(w.foreign)
 	w.fsMu.Unlock()
+	w.ioMu.Lock()
+	frontier = append(frontier, w.ioDirs...)
+	ioErrors := w.ioErrors
+	w.ioMu.Unlock()
 	slices.Sort(frontier)
+	frontier = slices.Compact(frontier)
 	snapshot := Snapshot{
 		Root:             w.root,
 		Frontier:         frontier,
 		UnreadableDirs:   unreadableDirs,
+		IOErrors:         ioErrors,
 		OtherFilesystems: otherFilesystems,
 		Excluded:         int(w.excluded.Load()),
 		Exclude:          w.opts.Exclude.Patterns(),

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/baalimago/duls/internal/role"
@@ -27,24 +28,34 @@ type Plan struct {
 	Dirs []scan.Dir
 }
 
-// Measured is the store seam the count consumes. Phase 6 implements it.
+// Measured is the store seam the count consumes; internal/cache implements it
+// (architecture/cache.md).
 type Measured interface {
-	// FileLines returns the line count stored for a file with this witness.
+	// LinesIn returns the line counts the store holds for one directory, by
+	// its absolute path; the count asks once per directory it lists.
+	LinesIn(dir string) HeldLines
+
+	// StoreFact offers one proven fact to the store.
+	//
+	//   - It never blocks the count and never fails: a store that cannot keep
+	//     up drops the persistence of the fact, never the fact, which costs a
+	//     future re-read and nothing else. (StoreFact.1)
+	//   - It does not persist a fact until its witness is older than the settle
+	//     window. (StoreFact.2, I25)
+	StoreFact(f Fact)
+}
+
+// HeldLines is what the store holds for one directory.
+type HeldLines interface {
+	// Lines returns the line count stored for one file of the directory with
+	// this witness.
 	//
 	//   - It reports false on any witness difference and never returns an error.
 	//     (FileLines.1)
 	//   - It reports false for a fact outside the configured trust window; a
 	//     damaged store reads as a miss. (FileLines.2)
 	//   - A returned count follows the LF rule. (FileLines.3, I7)
-	FileLines(path string, w scan.Witness) (int64, bool)
-
-	// StoreFact offers one proven fact to the store.
-	//
-	//   - It never blocks the count and never fails: a full mailbox drops the
-	//     fact, which costs a future re-read and nothing else. (StoreFact.1)
-	//   - It does not persist a fact until its witness is older than the settle
-	//     window. (StoreFact.2, I25)
-	StoreFact(f Fact)
+	Lines(name string, w scan.Witness) (int64, bool)
 }
 
 // Fact is one proven line count.
@@ -69,17 +80,21 @@ type Options struct {
 }
 
 // Result is what one count proved. Roles splits Measured, Lines and Skipped by
-// each file's role (architecture/role.md).
+// each file's role (architecture/role.md). ChangedDirs counts the directories
+// that changed since the walk, whose walk-counted files are Unknown; IOErrors
+// counts the files skipped for an I/O error (EIO), Unknown too.
 type Result struct {
-	Lines      int64
-	Measured   int
-	Skipped    int
-	Unknown    int
-	Unreadable int
-	Reused     int
-	Named      map[string]int64
-	Roles      [role.Count]role.Tally
-	Stopped    scan.Stop
+	Lines       int64
+	Measured    int
+	Skipped     int
+	Unknown     int
+	Unreadable  int
+	Reused      int
+	ChangedDirs int
+	IOErrors    int
+	Named       map[string]int64
+	Roles       [role.Count]role.Tally
+	Stopped     scan.Stop
 }
 
 // Counter counts lines under a deadline.
@@ -110,12 +125,21 @@ type Counter interface {
 	//   - A store hit with a matching witness is Measured without opening the
 	//     file; the coordinator is the only caller of StoreFact. (Count.6)
 	//   - An open refused for permission is Unknown and Unreadable, not an
-	//     error. A read or close failure returns a wrapped error and no Result;
-	//     a failed witness is Unknown and is not stored. (Count.7, I24)
-	//   - context.DeadlineExceeded returns the whole facts held with Stopped set
-	//     and a nil error. context.Canceled returns a wrapped error and no
-	//     Result, and it outranks the deadline when both are observable.
-	//     (Count.8, I11)
+	//     error. A path that vanished or no longer names a regular file
+	//     (scan.OpenRegular) is Unknown: it is never read or waited on. An open,
+	//     stat, read or close that fails with EIO (a failing disk) is Unknown
+	//     and counted in IOErrors. Any other read or close failure returns a
+	//     wrapped error and no Result; a failed witness is Unknown and is not
+	//     stored. (Count.7, I24)
+	//   - Each directory is listed again through the root with scan.Relist. A
+	//     directory that is no longer the one the walk listed (gone, refused,
+	//     swapped, or changed by its witness) is counted in ChangedDirs and the
+	//     files the walk counted directly in it are Unknown; an entry that
+	//     vanished between the listing and its stat is Unknown too. Neither is
+	//     an error (architecture/measure.md).
+	//   - Any end of ctx returns the whole facts held with Stopped set to
+	//     scan.StopOf(ctx) and a nil error: a spent deadline and an interrupt
+	//     are both a cut. (Count.8, I11)
 	//   - Measured + Skipped + Unknown equals the number of files dispatched, and
 	//     Unreadable is counted inside Unknown. (Count.9, I23)
 	//   - Every goroutine it started has exited before it returns. (Count.10, I19)
@@ -124,8 +148,8 @@ type Counter interface {
 	//   - Roles holds, per role of the root-relative path, the measured files,
 	//     their lines and the skipped files; they sum to Measured, Lines and
 	//     Skipped. (architecture/role.md)
-	//   - Cancellation wins over a simultaneous deadline; the first non-context
-	//     failure cancels remaining workers. (Count.12, I20, D26)
+	//   - The first non-context failure cancels remaining workers and is
+	//     returned. (Count.12, I20, D26)
 	//   - Count publishes PhaseCount progress through opts.Sink with cumulative
 	//     completed Files, measured Lines and completed Dirs counters, and Bytes
 	//     held at the walk's byte total. (Count.13, D29)
@@ -160,6 +184,7 @@ type outcome struct {
 	measured   bool
 	unknown    bool
 	unreadable bool
+	ioError    bool
 	aborted    bool
 	err        error
 }
@@ -171,24 +196,34 @@ type candidate struct {
 	unreadable bool
 }
 
-func (counter) Count(ctx context.Context, plan Plan, opts Options) (Result, error) {
+func (counter) Count(parent context.Context, plan Plan, opts Options) (Result, error) {
 	opts = withDefaults(opts)
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	state := &state{opts: opts, named: map[string]int64{}, sink: opts.Sink, now: opts.Now}
 	if len(plan.Dirs) > 0 {
 		state.bytes = plan.Dirs[0].Bytes
 	}
+	own := ownFiles(plan.Dirs)
+	// One read buffer per worker for the whole count, not one per file: a
+	// buffer per file is the count's largest allocation and feeds the GC.
+	buffers := make([][]byte, opts.Workers)
 	var cut bool
 	for _, dir := range plan.Dirs {
 		if ctx.Err() != nil {
 			cut = true
 			break
 		}
-		candidates, err := counter{}.list(plan.Root, dir, opts)
-		if err != nil {
-			return Result{}, err
+		listed := counter{}.list(plan.Root, dir, opts)
+		if listed.skipped {
+			state.changedDirs++
+			state.unknown += own[dir.Path]
+			state.dirs++
+			state.tick(false)
+			continue
 		}
+		candidates := listed.candidates
+		held := state.held(filepath.Join(plan.Root, filepath.FromSlash(dir.Path)))
 		var jobs []job
 		for _, cand := range candidates {
 			switch {
@@ -198,14 +233,14 @@ func (counter) Count(ctx context.Context, plan Plan, opts Options) (Result, erro
 				state.skipped++
 				state.roles[cand.role].Skipped++
 			default:
-				state.lookup(cand.job)
+				state.lookup(cand.job, held)
 				if !state.hit {
 					jobs = append(jobs, cand.job)
 				}
 			}
 			state.tick(false)
 		}
-		outcomes, err := counter{}.run(ctx, jobs, opts, cancel)
+		outcomes, err := counter{}.run(ctx, jobs, opts, cancel, buffers)
 		if err != nil {
 			return Result{}, err
 		}
@@ -222,50 +257,79 @@ func (counter) Count(ctx context.Context, plan Plan, opts Options) (Result, erro
 			break
 		}
 	}
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return Result{}, fmt.Errorf("measure: count: %w", context.Canceled)
-	}
 	stopped := scan.StopNone
-	if cut && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		stopped = scan.StopDeadline
+	if cut {
+		stopped = scan.StopOf(parent)
 	}
 	return Result{
-		Lines:      state.lines,
-		Measured:   state.measured,
-		Skipped:    state.skipped,
-		Unknown:    state.unknown,
-		Unreadable: state.unreadable,
-		Reused:     state.reused,
-		Named:      state.named,
-		Roles:      state.roles,
-		Stopped:    stopped,
+		Lines:       state.lines,
+		Measured:    state.measured,
+		Skipped:     state.skipped,
+		Unknown:     state.unknown,
+		Unreadable:  state.unreadable,
+		Reused:      state.reused,
+		ChangedDirs: state.changedDirs,
+		IOErrors:    state.ioErrors,
+		Named:       state.named,
+		Roles:       state.roles,
+		Stopped:     stopped,
 	}, nil
 }
 
-type state struct {
-	opts       Options
-	sink       scan.Sink
-	now        func() time.Time
-	named      map[string]int64
-	bytes      int64
-	lines      int64
-	measured   int
-	skipped    int
-	unknown    int
-	unreadable int
-	reused     int
-	roles      [role.Count]role.Tally
-	dirs       int64
-	hit        bool
-	last       time.Time
+// ownFiles is, per directory, the files the walk counted directly in it: its
+// subtree's files less its subdirectories'.
+func ownFiles(dirs []scan.Dir) map[string]int {
+	own := make(map[string]int, len(dirs))
+	for _, d := range dirs {
+		own[d.Path] += d.Files
+		if d.Path != "" {
+			own[parentOf(d.Path)] -= d.Files
+		}
+	}
+	return own
 }
 
-func (s *state) lookup(j job) {
-	s.hit = false
+func parentOf(rel string) string {
+	if i := strings.LastIndexByte(rel, '/'); i >= 0 {
+		return rel[:i]
+	}
+	return ""
+}
+
+type state struct {
+	opts        Options
+	sink        scan.Sink
+	now         func() time.Time
+	named       map[string]int64
+	bytes       int64
+	lines       int64
+	measured    int
+	skipped     int
+	unknown     int
+	unreadable  int
+	reused      int
+	changedDirs int
+	ioErrors    int
+	roles       [role.Count]role.Tally
+	dirs        int64
+	hit         bool
+	last        time.Time
+}
+
+// held is what the store holds for one directory, nil without a store.
+func (s *state) held(dir string) HeldLines {
 	if s.opts.Store == nil {
+		return nil
+	}
+	return s.opts.Store.LinesIn(dir)
+}
+
+func (s *state) lookup(j job, held HeldLines) {
+	s.hit = false
+	if held == nil {
 		return
 	}
-	lines, ok := s.opts.Store.FileLines(j.path, j.witness)
+	lines, ok := held.Lines(filepath.Base(j.path), j.witness)
 	if !ok {
 		return
 	}
@@ -280,6 +344,9 @@ func (s *state) apply(out outcome) {
 		s.unknown++
 		if out.unreadable {
 			s.unreadable++
+		}
+		if out.ioError {
+			s.ioErrors++
 		}
 		if out.aborted {
 			// The run was cut: the fact is not whole and not stored.
@@ -321,12 +388,23 @@ func (s *state) tick(force bool) {
 	})
 }
 
-func (c counter) list(root string, dir scan.Dir, opts Options) ([]candidate, error) {
-	path := filepath.Join(root, filepath.FromSlash(dir.Path))
-	entries, err := os.ReadDir(path)
+// listing is one directory's candidates in dispatch order, or that the
+// directory changed since the walk and was skipped.
+type listing struct {
+	candidates []candidate
+	skipped    bool
+}
+
+// list relists a directory of the walk through root and returns its
+// candidates. An entry whose stat fails is Unknown when the directory said it
+// was a regular file, Unreadable too when the stat was refused, and left out
+// otherwise.
+func (c counter) list(rootPath string, dir scan.Dir, opts Options) listing {
+	entries, err := scan.Relist(rootPath, dir)
 	if err != nil {
-		return nil, fmt.Errorf("measure: read %s: %w", path, err)
+		return listing{skipped: true}
 	}
+	path := filepath.Join(rootPath, filepath.FromSlash(dir.Path))
 	peek := make(map[string]bool, len(dir.Kids))
 	for _, kid := range dir.Kids {
 		if !kid.Dir {
@@ -355,12 +433,11 @@ func (c counter) list(root string, dir scan.Dir, opts Options) ([]candidate, err
 		}
 		info, err := entry.Info()
 		if err != nil {
-			if errors.Is(err, fs.ErrPermission) {
-				cand.unknown, cand.unreadable = true, true
+			if entry.Type().IsRegular() {
+				cand.unknown, cand.unreadable = true, errors.Is(err, fs.ErrPermission)
 				out = append(out, cand)
-				continue
 			}
-			return nil, fmt.Errorf("measure: stat %s: %w", abs, err)
+			continue
 		}
 		if !info.Mode().IsRegular() {
 			continue
@@ -378,10 +455,12 @@ func (c counter) list(root string, dir scan.Dir, opts Options) ([]candidate, err
 		}
 		return strings.Compare(a.rel, b.rel)
 	})
-	return out, nil
+	return listing{candidates: out}
 }
 
-func (c counter) run(ctx context.Context, jobs []job, opts Options, cancel context.CancelFunc) ([]outcome, error) {
+// run measures one directory's jobs on at most opts.Workers workers; worker i
+// reads through buffers[i], allocated on first use and kept for the count.
+func (c counter) run(ctx context.Context, jobs []job, opts Options, cancel context.CancelFunc, buffers [][]byte) ([]outcome, error) {
 	if len(jobs) == 0 {
 		return nil, nil
 	}
@@ -391,10 +470,14 @@ func (c counter) run(ctx context.Context, jobs []job, opts Options, cancel conte
 	outc := make(chan outcome, len(jobs))
 	var wg sync.WaitGroup
 	workers := min(opts.Workers, len(jobs))
-	for range workers {
+	for i := range workers {
+		if buffers[i] == nil {
+			buffers[i] = make([]byte, opts.Chunk)
+		}
+		buf := buffers[i]
 		wg.Go(func() {
 			for j := range jobc {
-				out := c.measure(ctx, j, opts)
+				out := c.measure(ctx, j, opts, buf)
 				if out.err != nil {
 					cancel()
 				}
@@ -421,21 +504,25 @@ func (c counter) run(ctx context.Context, jobs []job, opts Options, cancel conte
 	return out, nil
 }
 
-func (c counter) measure(ctx context.Context, j job, opts Options) outcome {
+func (c counter) measure(ctx context.Context, j job, opts Options, buf []byte) outcome {
 	out := outcome{job: j}
 	file, err := opts.Open(j.path)
 	if err != nil {
-		if errors.Is(err, fs.ErrPermission) {
+		switch {
+		case errors.Is(err, fs.ErrPermission):
 			out.unknown, out.unreadable = true, true
-			return out
+		case errors.Is(err, scan.ErrNotRegular) || errors.Is(err, fs.ErrNotExist):
+			// Swapped or gone since the walk: missed, as a failed witness is.
+			out.unknown = true
+		default:
+			out.fail(fmt.Errorf("measure: open %s: %w", j.path, err))
 		}
-		out.err = fmt.Errorf("measure: open %s: %w", j.path, err)
 		return out
 	}
 	pre, err := file.Stat()
 	if err != nil {
 		_ = file.Close()
-		out.err = fmt.Errorf("measure: stat %s: %w", j.path, err)
+		out.fail(fmt.Errorf("measure: stat %s: %w", j.path, err))
 		return out
 	}
 	if scan.WitnessOf(pre) != j.witness {
@@ -443,7 +530,7 @@ func (c counter) measure(ctx context.Context, j job, opts Options) outcome {
 		out.unknown = true
 		return out
 	}
-	lines, err := countLines(ctx, file, opts.Chunk)
+	lines, err := countLines(ctx, file, buf)
 	if errors.Is(err, errAborted) {
 		_ = file.Close()
 		out.unknown, out.aborted = true, true
@@ -451,13 +538,13 @@ func (c counter) measure(ctx context.Context, j job, opts Options) outcome {
 	}
 	if err != nil {
 		_ = file.Close()
-		out.err = fmt.Errorf("measure: read %s: %w", j.path, err)
+		out.fail(fmt.Errorf("measure: read %s: %w", j.path, err))
 		return out
 	}
 	post, err := file.Stat()
 	if err != nil {
 		_ = file.Close()
-		out.err = fmt.Errorf("measure: stat %s: %w", j.path, err)
+		out.fail(fmt.Errorf("measure: stat %s: %w", j.path, err))
 		return out
 	}
 	if scan.WitnessOf(post) != j.witness {
@@ -466,7 +553,7 @@ func (c counter) measure(ctx context.Context, j job, opts Options) outcome {
 		return out
 	}
 	if err := file.Close(); err != nil {
-		out.err = fmt.Errorf("measure: close %s: %w", j.path, err)
+		out.fail(fmt.Errorf("measure: close %s: %w", j.path, err))
 		return out
 	}
 	after, err := os.Lstat(j.path)
@@ -481,6 +568,17 @@ func (c counter) measure(ctx context.Context, j job, opts Options) outcome {
 	out.measured = true
 	out.lines = lines
 	return out
+}
+
+// fail records why a file could not be measured: an I/O error (EIO, a failing
+// disk) makes it Unknown and counted, and any other failure is the count's
+// error.
+func (o *outcome) fail(err error) {
+	if errors.Is(err, syscall.EIO) {
+		o.unknown, o.ioError = true, true
+		return
+	}
+	o.err = err
 }
 
 var errAborted = errors.New("count aborted")
@@ -514,8 +612,7 @@ func (c *lineCounter) lines() int64 {
 	return c.newlines + 1
 }
 
-func countLines(ctx context.Context, file *os.File, chunk int) (int64, error) {
-	buf := make([]byte, chunk)
+func countLines(ctx context.Context, file *os.File, buf []byte) (int64, error) {
 	var counter lineCounter
 	for {
 		if ctx.Err() != nil {
@@ -568,7 +665,7 @@ func withDefaults(opts Options) Options {
 		opts.Now = time.Now
 	}
 	if opts.Open == nil {
-		opts.Open = os.Open
+		opts.Open = scan.OpenRegular
 	}
 	return opts
 }

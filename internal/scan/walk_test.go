@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -235,16 +236,42 @@ func TestObservationOpensTheDirectoryItIsCounting(t *testing.T) {
 	}
 }
 
-func TestCancelReturnsError(t *testing.T) {
+// TestInterruptIsACut proves an interrupt ends the walk like a spent
+// deadline: the facts held, declared cut by an interrupt, and no error.
+func TestInterruptIsACut(t *testing.T) {
 	root := tree(t, 2, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	snap, err := scan.New().Walk(ctx, root, scan.WalkOptions{Workers: 2}, nil)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error = %v, want a wrapped context.Canceled", err)
+	if err != nil {
+		t.Fatalf("an interrupt is an error: %v", err)
 	}
-	if !reflect.DeepEqual(snap, scan.Snapshot{}) {
-		t.Fatalf("snapshot = %+v, want the zero snapshot", snap)
+	if snap.Stopped != scan.StopInterrupt || !slices.Contains(snap.Frontier, "") {
+		t.Fatalf("snapshot = %+v, want the root open and the interrupt named", snap)
+	}
+}
+
+func TestStopNamesItsCause(t *testing.T) {
+	live := context.Background()
+	spent, cancel := context.WithDeadline(live, time.Unix(0, 0))
+	defer cancel()
+	interrupted, interrupt := context.WithCancel(live)
+	interrupt()
+	for _, tt := range []struct {
+		ctx  context.Context
+		stop scan.Stop
+		name string
+	}{
+		{live, scan.StopNone, "none"},
+		{spent, scan.StopDeadline, "deadline"},
+		{interrupted, scan.StopInterrupt, "interrupt"},
+	} {
+		if got := scan.StopOf(tt.ctx); got != tt.stop || got.String() != tt.name {
+			t.Errorf("StopOf = %v (%s), want %v (%s)", got, got, tt.stop, tt.name)
+		}
+	}
+	if got := scan.Stop(9).String(); got != "stop" {
+		t.Errorf("Stop(9) = %q, want stop", got)
 	}
 }
 
@@ -311,21 +338,86 @@ func TestRootErrors(t *testing.T) {
 	}
 }
 
-// TestChildStatFailure proves one child the walk cannot inspect ends the walk:
-// the first failure cancels the remaining workers and no snapshot is returned
-// (Walk.7, Walk.10).
+// TestChildStatFailure proves a child the walk cannot stat for a reason other
+// than permission or a vanished path ends the walk: the first failure cancels
+// the remaining workers and no snapshot is returned (Walk.7, Walk.10). A tree
+// deeper than PATH_MAX gives ENAMETOOLONG.
 func TestChildStatFailure(t *testing.T) {
+	root := t.TempDir()
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := strings.Repeat("n", 250)
+	for range 20 {
+		if err := dir.Mkdir(name, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		next, err := dir.OpenRoot(name)
+		_ = dir.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir = next
+	}
+	_ = dir.Close()
+	snap, err := scan.New().Walk(context.Background(), root, scan.WalkOptions{Workers: 4}, nil)
+	if err == nil || !strings.Contains(err.Error(), root) || errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("error = %v, want a stat failure naming a path below %s", err, root)
+	}
+	if !reflect.DeepEqual(snap, scan.Snapshot{}) {
+		t.Fatalf("snapshot = %+v, want none", snap)
+	}
+}
+
+// TestIOErrorBelowTheRootIsSkippedAndCounted proves an EIO below the root, as
+// a failing disk returns, never ends the walk: the file or directory is
+// skipped, IOErrors counts it, and its directory stays in Frontier, so every
+// total above it is a lower bound. The same error at the root is a failure.
+func TestIOErrorBelowTheRootIsSkippedAndCounted(t *testing.T) {
+	root := t.TempDir()
+	file(t, root, "a/ok.txt", 3)
+	file(t, root, "a/bad.txt", 5)
+	file(t, root, "b/sub/x.txt", 7)
+	file(t, root, "c/y.txt", 1)
+	failing := func(bad ...string) func(string) (fs.FileInfo, error) {
+		return func(p string) (fs.FileInfo, error) {
+			for _, b := range bad {
+				if p == filepath.Join(root, b) {
+					return nil, &fs.PathError{Op: "lstat", Path: p, Err: syscall.EIO}
+				}
+			}
+			return os.Lstat(p)
+		}
+	}
+	snap, err := scan.New().Walk(context.Background(), root, scan.WalkOptions{Workers: 4, Lstat: failing("a/bad.txt", "b")}, nil)
+	if err != nil {
+		t.Fatalf("Walk: %v, want the I/O errors skipped", err)
+	}
+	if snap.IOErrors != 2 || snap.Files != 2 || snap.Bytes != 4 || !reflect.DeepEqual(snap.Frontier, []string{"a", "b"}) {
+		t.Fatalf("snapshot = %d I/O errors, %d files, %d bytes, frontier %q; want 2, 2, 4 and [a b]", snap.IOErrors, snap.Files, snap.Bytes, snap.Frontier)
+	}
+	snap, err = scan.New().Walk(context.Background(), root, scan.WalkOptions{Workers: 4, Lstat: failing("")}, nil)
+	if err == nil || !errors.Is(err, syscall.EIO) || !reflect.DeepEqual(snap, scan.Snapshot{}) {
+		t.Fatalf("Walk = %v, %+v; want the root's I/O error and no snapshot", err, snap)
+	}
+}
+
+// TestChildRefusedForStatIsDeclared proves a directory the walk cannot even
+// stat, because its parent is not searchable, is refused, not a failure: it
+// stays open and is counted, and the walk returns what it proved (Walk.7).
+func TestChildRefusedForStatIsDeclared(t *testing.T) {
 	root := tree(t, 60, 1)
 	if err := os.Chmod(root, 0o444); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
 	snap, err := scan.New().Walk(context.Background(), root, scan.WalkOptions{Workers: 4}, nil)
-	if err == nil || !strings.Contains(err.Error(), root) || !errors.Is(err, fs.ErrPermission) {
-		t.Fatalf("error = %v, want a permission error naming a child of %s", err, root)
+	if err != nil {
+		t.Fatalf("Walk: %v, want the refused children declared", err)
 	}
-	if !reflect.DeepEqual(snap, scan.Snapshot{}) {
-		t.Fatalf("snapshot = %+v, want none", snap)
+	if snap.UnreadableDirs != 60 || len(snap.Frontier) != 60 || snap.Files != 0 {
+		t.Fatalf("snapshot = %d refused, frontier %d, %d files; want 60, 60 and 0", snap.UnreadableDirs, len(snap.Frontier), snap.Files)
 	}
 }
 

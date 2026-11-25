@@ -42,6 +42,10 @@ func Main(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "itest: build duls: %v\n%s", err, out)
 		os.Exit(1)
 	}
+	if err := writeStand(filepath.Join(dir, "stand")); err != nil {
+		fmt.Fprintf(os.Stderr, "itest: write the stand-in: %v\n", err)
+		os.Exit(1)
+	}
 	os.Exit(m.Run())
 }
 
@@ -131,25 +135,73 @@ var ANSIEscapeRE = regexp.MustCompile("\x1b\\[[0-9;]*m")
 // StripANSI removes every ANSI SGR escape sequence from s.
 func StripANSI(s string) string { return ANSIEscapeRE.ReplaceAllString(s, "") }
 
-// Layout turns a visual answer into the layout text a scenario asserts: the
-// frame's last erase ends one run's frame, the strip and the blank line after
-// it are dropped, every escape sequence is removed, and every row box becomes
-// the two-column margin it occupies. The result carries one trailing newline
-// when it holds a line.
+// Layout turns a visual answer into the size view a scenario asserts: the
+// report as Report gives it, without the phase line, the strip and the blank
+// line after it, and without phase 3's sections, which follow the view after
+// a blank line. The result carries one trailing newline when it holds a line.
 func Layout(styled string) string {
-	if cut := strings.LastIndex(styled, "\x1b[2K"); cut >= 0 {
-		styled = styled[cut+len("\x1b[2K"):]
-	}
-	text := strings.TrimSuffix(StripANSI(styled), "\n")
-	if text == "" {
+	lines := reportLines(styled)
+	if len(lines) == 0 {
 		return ""
 	}
-	lines := strings.Split(text, "\n")
+	lines = lines[1:]
 	if len(lines) > 1 && strings.HasPrefix(lines[0], "█") && lines[1] == "" {
 		lines = lines[2:]
 	}
 	for i, line := range lines {
-		lines[i] = strings.Replace(line, "  ■ ", "  ", 1)
+		if line == "" {
+			lines = lines[:i]
+			break
+		}
+	}
+	if len(lines) == 0 {
+		return ""
 	}
 	return strings.Join(lines, "\n") + "\n"
+}
+
+// Report turns a visual answer into the whole report as text: the frame's
+// last erase ends the run's frame, every escape sequence is removed, every row
+// box becomes the two-column margin it occupies, and every elapsed time on the
+// phase line becomes `#s`, so a scenario can pin the layout. The result
+// carries one trailing newline when it holds a line.
+func Report(styled string) string {
+	lines := reportLines(styled)
+	if len(lines) == 0 {
+		return ""
+	}
+	lines[0] = ClockRE.ReplaceAllString(lines[0], "#s")
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// ClockRE matches one elapsed time of the phase line: `<0.1s`, `1.2s` or
+// `1m05s`.
+var ClockRE = regexp.MustCompile(`<?\d+(\.\d|m\d\d)?s\b`)
+
+// EraseEnd closes the frame's final erase: the last line cleared, then the
+// screen below the block's top (architecture/frame.md).
+const EraseEnd = "\x1b[2K\x1b[J"
+
+// AfterErase splits a visual run's stream at the frame's final erase: the
+// frames before it and the answer after it. A run that drew no frame is all
+// answer, and erased is false.
+func AfterErase(stream string) (frames, answer string, erased bool) {
+	cut := strings.LastIndex(stream, EraseEnd)
+	if cut < 0 {
+		return "", stream, false
+	}
+	return stream[:cut], stream[cut+len(EraseEnd):], true
+}
+
+func reportLines(styled string) []string {
+	_, styled, _ = AfterErase(styled)
+	text := strings.TrimSuffix(StripANSI(styled), "\n")
+	if text == "" {
+		return nil
+	}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		lines[i] = strings.Replace(line, "  ■ ", "  ", 1)
+	}
+	return lines
 }

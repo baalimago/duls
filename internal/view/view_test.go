@@ -196,19 +196,22 @@ func TestFooterNamesTheStoppedPhase(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
 		phase scan.Phase
+		stop  scan.Stop
 		want  string
 	}{
-		{"a cut walk", scan.PhaseWalk, "walk"},
-		{"a cut count", scan.PhaseCount, "count"},
+		{"a cut walk", scan.PhaseWalk, scan.StopDeadline, "partial: walk deadline 2s"},
+		{"a cut count", scan.PhaseCount, scan.StopDeadline, "partial: count deadline 2s"},
+		{"an interrupted walk", scan.PhaseWalk, scan.StopInterrupt, "partial: walk interrupt ·"},
+		{"an interrupted count", scan.PhaseCount, scan.StopInterrupt, "partial: count interrupt ·"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			v := plan.View{Totals: plan.Totals{
 				Files: 1, Bytes: 10, BytesExact: false, Lines: 0, LinesExact: false,
-				Stopped: scan.StopDeadline, StoppedPhase: tt.phase,
+				Stopped: tt.stop, StoppedPhase: tt.phase,
 			}}
 			lines := body(v, view.Options{Width: 150, Limit: 2 * time.Second})
-			if footer := lines[len(lines)-1]; !strings.Contains(footer, tt.want) || !strings.Contains(footer, "2s") {
-				t.Fatalf("footer = %q, want the %s deadline and the limit", footer, tt.want)
+			if footer := lines[len(lines)-1]; !strings.Contains(footer, tt.want) {
+				t.Fatalf("footer = %q, want %q", footer, tt.want)
 			}
 		})
 	}
@@ -253,11 +256,13 @@ func TestFooterCounts(t *testing.T) {
 	v.Totals.Unknown = 1
 	v.Totals.Unreadable = 2
 	v.Totals.UnreadableDirs = 1
+	v.Totals.ChangedDirs = 4
+	v.Totals.IOErrors = 5
 	v.Totals.OtherFilesystems = 2
 	v.Totals.LinesExact = false
 	lines := body(v, view.Options{Width: 150})
 	footer := lines[len(lines)-1]
-	for _, want := range []string{"skipped 3", "unknown 1", "unreadable 2", "unreadable dirs 1", "other filesystems 2"} {
+	for _, want := range []string{"skipped 3", "unknown 1", "unreadable 2", "unreadable dirs 1", "io errors 5", "changed dirs 4", "other filesystems 2"} {
 		if !strings.Contains(footer, want) {
 			t.Fatalf("footer = %q, lacks %q", footer, want)
 		}
@@ -561,5 +566,45 @@ func TestFooterStatesExclusions(t *testing.T) {
 	}
 	if lines := body(fullView(), view.Options{Width: 150}); strings.Contains(strings.Join(lines, "\n"), "excluded") {
 		t.Fatal("a view without patterns states an exclusion count")
+	}
+}
+
+// TestTypeLineNeverPrintsAFalseZero proves a type with files whose share rounds
+// to zero prints `<1%`, as the role line does.
+func TestTypeLineNeverPrintsAFalseZero(t *testing.T) {
+	v := plan.View{Totals: plan.Totals{Files: 1000, Lines: -1, Types: []plan.TypeShare{{Ext: ".go", Files: 996, Share: 100}, {Ext: ".sh", Files: 4, Share: 0}}}}
+	types := rowContaining(t, body(v, view.Options{Width: 150}), "types")
+	if types != "  types  100% .go · <1% .sh" {
+		t.Fatalf("type line = %q, want <1%% for the four .sh files", types)
+	}
+}
+
+// TestColumnsAlignByDisplayWidth proves the columns line up on screen when a
+// name holds wide runes, emoji or combining marks: every row's size ends at
+// the header's display column, and a name or peek cut to the width never
+// exceeds it
+// (architecture/tui.md).
+func TestColumnsAlignByDisplayWidth(t *testing.T) {
+	entries := []plan.Entry{
+		{Name: "源码", Kind: plan.Directory, Files: 3, Bytes: 400, Exact: true, Share: 40, Kids: []plan.Item{{Name: "项目说明文件项目说明文件项目说明文件.md", Lines: 9}}},
+		{Name: "🚀rocket", Kind: plan.Directory, Files: 2, Bytes: 300, Exact: true, Share: 30, Kids: []plan.Item{{Name: "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀.go", Lines: 3}}},
+		{Name: "cafe\u0301", Kind: plan.File, Bytes: 200, Exact: true, Lines: 4, Share: 20},
+		{Name: "plain", Kind: plan.File, Bytes: 100, Exact: true, Lines: 2, Share: 10},
+	}
+	v := plan.View{Totals: plan.Totals{Files: 7, Bytes: 1000, BytesExact: true, Lines: 18, LinesExact: true, Measured: 7}, Entries: entries}
+	for _, width := range []int{40, 60, 150} {
+		lines := body(v, view.Options{Width: width})
+		header := lines[1]
+		edge := tui.Cells(header[:strings.Index(header, "size")+len("size")])
+		for _, name := range []string{"源码", "🚀", "caf", "plain"} {
+			row := rowContaining(t, lines, name)
+			end := strings.Index(row, " B") + len(" B")
+			if got := tui.Cells(row[:end]); got != edge {
+				t.Fatalf("width %d: row %q ends its size at column %d, the header at %d", width, row, got, edge)
+			}
+			if got := tui.Cells(row); got > width {
+				t.Fatalf("width %d: row %q takes %d columns", width, row, got)
+			}
+		}
 	}
 }

@@ -1,4 +1,4 @@
-// Package frame draws the live outline into a terminal while a scan runs and
+// Package frame draws the live report into a terminal while a run works and
 // erases it before the answer is written.
 package frame
 
@@ -8,51 +8,59 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/baalimago/duls/internal/scan"
 )
 
-// Options configure one rasterizer.
+// Options configure one rasterizer. Size reports the terminal's columns and
+// rows now, 0 for what it cannot tell; nil is an unknown size. Lines returns
+// the block to draw at a width of columns: rows, when above zero, is the most
+// lines the terminal keeps under the cursor and the block must fit it; zero
+// means the height is unknown, and the block must be the compact one. Tick,
+// when above zero, repaints that often without an observation, so a clock on
+// screen moves.
 type Options struct {
 	Out      io.Writer
 	Enabled  bool
 	Trigger  time.Duration
 	Interval time.Duration
+	Tick     time.Duration
+	Size     func() (columns, rows int)
 	Now      func() time.Time
-	Lines    func(scan.Progress) []string
+	Lines    func(rows, columns int) []string
 }
 
-// Rasterizer draws the live outline into a terminal.
+// Rasterizer draws the live report into a terminal.
 type Rasterizer interface {
-	// Publish offers one progress observation to the frame.
+	// Request asks for a frame: an observation arrived.
 	//
 	//   - It is a no-op when Enabled is false, for every call; a disabled frame
 	//     emits no escape sequence. (Publish.1, I5)
-	//   - The first frame appears no earlier than Trigger after New, and never
-	//     before the first observation. (Publish.2, I12)
-	//   - At most one frame is written per Interval, never before the first
-	//     observation, and never sooner than five times the cost of the last
-	//     frame, so the frames that follow take at most a fifth of the run's
-	//     time. (Publish.3, I12, D29)
-	//   - A frame is written only when its lines differ from the frame on screen;
-	//     a line that is identical is passed over with a cursor move, and a block
-	//     whose height changed is erased and drawn whole. (Publish.4, I12)
-	//   - The frame is exactly the lines Lines returns for that observation; the
-	//     rasterizer adds and drops none, so it adds presentation only. Unknown
-	//     and lower-bound marks and the row/child bounds are unchanged. (Publish.5, I3, I6, I13, I15)
-	//   - An observation whose Files, Bytes, Lines or Dirs counter is lower than
-	//     the last one drawn is ignored, so the frame never moves backwards. (Publish.6, D29)
+	//   - The first frame appears no earlier than Trigger after New. (Publish.2, I12)
+	//   - At most one frame is written per Interval, and never sooner than five
+	//     times the cost of the last frame, so the frames take at most a fifth of
+	//     the run's time. (Publish.3, I12, D29)
+	//   - A frame is written only when its lines differ from the frame on
+	//     screen. An unchanged line is passed over; a changed line is rewritten
+	//     from its first changed cell, span by span, so a clock rewrites its
+	//     digits and a spinner its one cell; new lines are appended and lines
+	//     no longer drawn are cleared. (Publish.4, I12)
+	//   - The frame is exactly the lines Lines returns for the size Size
+	//     reports now; it adds and drops none. (Publish.5, I3, I6, I13, I15)
+	//   - When the size changed since the last frame, the frame is cleared from
+	//     its top to the end of the screen and drawn whole at the new size.
 	//   - A write failure disables the rasterizer for the rest of the run; it
 	//     never returns an error, never panics and never retries. (Publish.7)
-	//   - The frame's lines come from the same planner and renderer as the answer;
-	//     it defines no ordering or output facts. (Publish.8, I15)
-	scan.Sink
+	Request()
 
-	// Erase removes the frame.
+	// Start starts the ticker, which requests a frame every Tick until Erase.
+	// A second Start does nothing.
+	Start()
+
+	// Erase stops the ticker, waits for its goroutine to exit, and removes the
+	// frame.
 	//
 	// - It clears exactly the lines of the last frame, and lines nothing else.
 	//   (Erase.1)
-	// - After Erase, Publish writes nothing and a second Erase writes nothing.
+	// - After Erase, Request writes nothing and a second Erase writes nothing.
 	//   (Erase.2)
 	Erase()
 }
@@ -62,7 +70,7 @@ func New(opts Options) Rasterizer {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &raster{opts: opts, start: opts.Now()}
+	return &raster{opts: opts, start: opts.Now(), stop: make(chan struct{}), done: make(chan struct{})}
 }
 
 // frameDuty makes the interval at least this many times the cost of the last
@@ -77,44 +85,88 @@ type raster struct {
 	lastAt   time.Time
 	lastCost time.Duration
 	last     []string
-	lastObs  scan.Progress
-	haveObs  bool
+	columns  int
+	rows     int
 	drawn    bool
 	erased   bool
 	failed   bool
+
+	once    sync.Once
+	started bool
+	stop    chan struct{}
+	done    chan struct{}
 }
 
-func (r *raster) Publish(p scan.Progress) {
+func (r *raster) Request() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.opts.Enabled || r.failed || r.erased || r.opts.Lines == nil {
-		return
-	}
-	if r.haveObs && !grows(r.lastObs, p) {
-		return
-	}
-	if !r.due() {
+	if !r.opts.Enabled || r.failed || r.erased || r.opts.Lines == nil || !r.due() {
 		return
 	}
 	start := r.opts.Now()
-	defer func() { r.lastCost = r.opts.Now().Sub(start) }()
-	lines := r.opts.Lines(p)
-	if len(lines) == 0 {
-		r.accept(p, nil)
+	defer func() {
+		r.lastAt = r.opts.Now()
+		r.lastCost = r.lastAt.Sub(start)
+	}()
+	columns, rows := r.size()
+	lines := r.opts.Lines(max(0, rows-1), columns)
+	resized := r.drawn && (columns != r.columns || rows != r.rows)
+	if len(lines) == 0 || (r.drawn && !resized && equal(r.last, lines)) {
 		return
 	}
-	if r.drawn && equal(r.last, lines) {
-		r.accept(p, lines)
-		return
+	bytes := paint(r.last, lines)
+	if resized {
+		bytes = redraw(len(r.last), lines)
 	}
-	if err := r.write(paint(r.last, lines)); err != nil {
+	if err := r.write(bytes); err != nil {
 		r.failed = true
 		return
 	}
-	r.accept(p, lines)
+	r.last, r.drawn, r.columns, r.rows = lines, true, columns, rows
+}
+
+func (r *raster) size() (int, int) {
+	if r.opts.Size == nil {
+		return 0, 0
+	}
+	return r.opts.Size()
+}
+
+func (r *raster) Start() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.started || r.erased || !r.opts.Enabled || r.opts.Tick <= 0 {
+		return
+	}
+	select {
+	case <-r.stop:
+		return
+	default:
+	}
+	r.started = true
+	go func() {
+		defer close(r.done)
+		ticker := time.NewTicker(r.opts.Tick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				r.Request()
+			case <-r.stop:
+				return
+			}
+		}
+	}()
 }
 
 func (r *raster) Erase() {
+	r.once.Do(func() { close(r.stop) })
+	r.mu.Lock()
+	started := r.started
+	r.mu.Unlock()
+	if started {
+		<-r.done
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.erased = true
@@ -125,14 +177,6 @@ func (r *raster) Erase() {
 		r.failed = true
 	}
 	r.last = nil
-}
-
-func (r *raster) accept(p scan.Progress, lines []string) {
-	r.lastObs = p
-	r.lastAt = r.opts.Now()
-	r.haveObs = true
-	r.last = lines
-	r.drawn = len(lines) > 0
 }
 
 func (r *raster) due() bool {
@@ -154,11 +198,6 @@ func (r *raster) write(s string) error {
 	return err
 }
 
-func grows(prev, next scan.Progress) bool {
-	return next.Files >= prev.Files && next.Bytes >= prev.Bytes &&
-		next.Lines >= prev.Lines && next.Dirs >= prev.Dirs
-}
-
 func equal(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -171,37 +210,35 @@ func equal(a, b []string) bool {
 	return true
 }
 
-// paint returns the bytes that replace prev with next. The cursor starts and
-// ends on the column 0 of the line below the block.
+// paint returns the bytes that turn the block prev on screen into next. The
+// cursor starts and ends on column 0 of the line below the block.
 func paint(prev, next []string) string {
-	if len(prev) != len(next) {
-		return eraseSeq(len(prev)) + drawAll(next)
-	}
-	if len(next) == 0 {
-		return ""
-	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "\x1b[%dA\r", len(prev))
+	if len(prev) > 0 {
+		fmt.Fprintf(&b, "\x1b[%dA\r", len(prev))
+	}
 	for i, line := range next {
-		if line != prev[i] {
-			b.WriteString("\x1b[2K")
-			b.WriteString(line)
+		switch {
+		case i >= len(prev):
+			b.WriteString(line + "\n")
+		default:
+			b.WriteString(repaint(prev[i], line))
+			b.WriteString(down)
 		}
-		b.WriteString(down)
+	}
+	if extra := len(prev) - len(next); extra > 0 {
+		for range extra {
+			b.WriteString(clear + down)
+		}
+		fmt.Fprintf(&b, "\x1b[%dA\r", extra)
 	}
 	return b.String()
 }
 
-// drawAll writes the whole block below the cursor.
-func drawAll(lines []string) string {
-	if len(lines) == 0 {
-		return ""
-	}
-	return strings.Join(lines, "\n") + "\n"
-}
-
-// eraseSeq clears height lines above the cursor and leaves the cursor at the top
-// of the cleared block.
+// eraseSeq clears height lines above the cursor and everything below the
+// block's top, so an echo the terminal wrote below the block, such as `^C` or
+// typed-ahead keys, goes too; the cursor is left at the top of the cleared
+// block.
 func eraseSeq(height int) string {
 	if height <= 0 {
 		return ""
@@ -214,11 +251,28 @@ func eraseSeq(height int) string {
 			b.WriteString(up)
 		}
 	}
+	return b.String() + clearBelow
+}
+
+// redraw clears the block of height lines and everything below it, and draws
+// lines whole: the terminal changed size, so no cell is where it was.
+func redraw(height int, lines []string) string {
+	var b strings.Builder
+	if height > 0 {
+		fmt.Fprintf(&b, "\x1b[%dA", height)
+	}
+	b.WriteString("\r" + clearBelow)
+	for _, line := range lines {
+		b.WriteString(line + "\n")
+	}
 	return b.String()
 }
 
 const (
-	clear = "\x1b[2K"
-	up    = "\x1b[1A\r"
-	down  = "\x1b[1B\r"
+	clear      = "\x1b[2K"
+	clearBelow = "\x1b[J"
+	clearTail  = "\x1b[K"
+	reset      = "\x1b[0m"
+	up         = "\x1b[1A\r"
+	down       = "\r\x1b[1B"
 )

@@ -13,9 +13,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/baalimago/duls/internal/activity"
 	"github.com/baalimago/duls/internal/agent"
 	"github.com/baalimago/duls/internal/cache"
 	"github.com/baalimago/duls/internal/frame"
+	"github.com/baalimago/duls/internal/inspect"
 	"github.com/baalimago/duls/internal/measure"
 	"github.com/baalimago/duls/internal/plan"
 	"github.com/baalimago/duls/internal/scan"
@@ -48,19 +50,19 @@ type Request struct {
 // The composition's constants are the README's parameters.
 const (
 	frameInterval = 16 * time.Millisecond
-	storeCap      = 32 << 20
-	flushBudget   = 200 * time.Millisecond
-	largeCap      = 64 << 20
-	minChunk      = 16 << 10
-	maxChunk      = 64 << 20
+	frameTick     = 100 * time.Millisecond
+	// storeTail is the most the run waits after its answer for the store's
+	// writer to append what is still queued (architecture/cache.md).
+	storeTail = time.Second
+	largeCap  = 64 << 20
+	minChunk  = 16 << 10
+	maxChunk  = 64 << 20
 )
 
 // Run scans the requested directory and writes its size view to the
-// options' stdout.
+// options' stdout. Any end of ctx, a spent deadline or an interrupt, cuts the
+// phase that runs and the view states what is held (architecture/errors.md).
 func Run(ctx context.Context, opts Options, req Request) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("duls: %w", err)
-	}
 	root, err := resolveRoot(opts, req.Path)
 	if err != nil {
 		return err
@@ -75,22 +77,34 @@ func Run(ctx context.Context, opts Options, req Request) error {
 	viewOpts := view.Options{Style: style, Width: opts.widthOf(out), Bytes: req.Bytes, Limit: req.Timeout}
 	planner := plan.New()
 	renderer := view.New()
-	liveOpts := viewOpts
-	liveOpts.Provisional = true
-	live := &live{planner: planner, renderer: renderer, opts: liveOpts}
+	now := opts.clock()
+	report := newLive(planner, renderer, viewOpts, now, req.Timeout)
 	raster, sink := frame.New(frame.Options{
 		Out:      out,
 		Enabled:  form == tui.Visual,
 		Trigger:  0,
 		Interval: frameInterval,
-		Lines:    live.lines,
+		Tick:     frameTick,
+		Size:     func() (int, int) { return opts.widthOf(out), opts.heightOf(out) },
+		Now:      now,
+		Lines:    report.lines,
 	}), scan.Sink(nil)
-	// The frame never outlives the run: a failure leaves no painted progress
-	// behind the one error line (architecture/frame.md).
-	defer raster.Erase()
+	// The frame and its ticker never outlive the run: a failure leaves no
+	// painted progress behind the one error line (architecture/frame.md).
+	// While the frame is live the terminal does not echo typed keys, so an
+	// Enter cannot scroll the screen under it.
+	release := func() {}
+	defer func() {
+		raster.Erase()
+		release()
+	}()
 	if form == tui.Visual {
-		sink = raster
+		release = tui.HoldEcho(out)
+		sink = report
+		report.draw(raster)
+		raster.Start()
 	}
+	report.begin(stageWalk)
 	if req.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
@@ -105,17 +119,24 @@ func Run(ctx context.Context, opts Options, req Request) error {
 		Workers: preset.Workers,
 		Buffer:  preset.Buffer,
 		Nice:    preset.Nice,
+		Lstat:   opts.Lstat,
 	}, sink)
 	if err != nil {
 		return err
 	}
+	report.end(stageWalk, snapshot.Stopped)
 	// The device is a fact of this run: what it holds is what the run could not
 	// reach. A platform that cannot report it states no device usage, never a
 	// failure (architecture/scan.md).
 	if fs, err := scan.FilesystemOf(root); err == nil {
 		snapshot.Filesystem = &fs
 	}
-	live.set(snapshot)
+	report.set(snapshot)
+	// A cut walk leaves the count nothing to do: its phase stays unstarted.
+	walked := snapshot.Stopped == scan.StopNone
+	if walked {
+		report.begin(stageCount)
+	}
 	large := int64(0)
 	if req.Timeout > 0 {
 		large = largeCap
@@ -134,43 +155,121 @@ func Run(ctx context.Context, opts Options, req Request) error {
 		return err
 	}
 	measured := plan.Measured{
-		Lines:      result.Named,
-		Total:      result.Lines,
-		Measured:   result.Measured,
-		Skipped:    result.Skipped,
-		Unknown:    result.Unknown,
-		Unreadable: result.Unreadable,
-		Reused:     result.Reused,
-		Roles:      result.Roles,
-		Stopped:    result.Stopped,
+		Lines:       result.Named,
+		Total:       result.Lines,
+		Measured:    result.Measured,
+		Skipped:     result.Skipped,
+		Unknown:     result.Unknown,
+		Unreadable:  result.Unreadable,
+		ChangedDirs: result.ChangedDirs,
+		IOErrors:    result.IOErrors,
+		Reused:      result.Reused,
+		Roles:       result.Roles,
+		Stopped:     result.Stopped,
+	}
+	report.count(measured)
+	if walked {
+		report.end(stageCount, result.Stopped)
 	}
 	planned := planner.Plan(snapshot, measured)
+	passOpts := inspect.Options{Workers: preset.Workers, Large: large, All: req.All, Exclude: req.Exclude, Store: store}
+	if form == tui.Visual {
+		passOpts.Sink = inspecting{report}
+	}
+	if planned.Totals.Stopped == scan.StopNone {
+		report.begin(stageInspect)
+	}
+	facts := content(ctx, snapshot, planned, passOpts, activity.Options{Git: "git", Env: opts.Env})
+	if facts.inspect != nil {
+		report.end(stageInspect, facts.stopped())
+		planned.Totals = withIOErrors(planned.Totals, facts.inspect.IOErrors)
+	}
 	if form == tui.Agent {
-		return writeAgent(out, store, root, req.Timeout, planned)
+		return writeAgent(out, store, root, req.Timeout, planned, facts)
 	}
-	lines := renderer.Lines(planned, viewOpts)
-	if sink != nil {
-		raster.Erase()
-	}
+	// The answer fits the terminal as it is when the answer prints.
+	viewOpts.Width = opts.widthOf(out)
+	lines := report.answer(planned, viewOpts, view.Content{
+		Inspect: facts.inspect, Activity: facts.activity, Files: snapshot.Files, Bytes: snapshot.Bytes,
+	})
+	// The frame is erased before the first byte of the answer, which prints
+	// whole below where the frame was (architecture/frame.md).
+	raster.Erase()
+	release()
 	if _, err := io.WriteString(out, strings.Join(lines, "\n")+"\n"); err != nil {
 		return fmt.Errorf("write: %w", err)
 	}
-	_ = store.Flush(flushBudget)
+	store.Finish(storeTail)
 	return nil
 }
 
-// writeAgent writes the agent document of the run and flushes the store. It
+// withIOErrors adds phase 3's I/O errors to the one counter of the run; while
+// it is above zero no total claims to be exact (architecture/errors.md).
+func withIOErrors(t plan.Totals, n int) plan.Totals {
+	if n > 0 {
+		t.IOErrors += n
+		t.BytesExact, t.LinesExact = false, false
+	}
+	return t
+}
+
+// contentFacts are phase 3's facts: nil when the phase never started.
+type contentFacts struct {
+	inspect  *inspect.Result
+	activity *activity.Result
+}
+
+// stopped is why phase 3 stopped: the content pass's cause, else the log's.
+func (c contentFacts) stopped() scan.Stop {
+	switch {
+	case c.inspect != nil && c.inspect.Stopped != scan.StopNone:
+		return c.inspect.Stopped
+	case c.activity != nil:
+		return c.activity.Stopped
+	}
+	return scan.StopNone
+}
+
+// content runs phase 3 when the walk and the count finished. Its producers,
+// the content pass and the version-control log, run concurrently under the
+// run's context and are both joined before it returns; activity ranks at the
+// join, over the files the pass listed. A context that ended after the count
+// still runs them: each states that it was cut and why. A phase that never
+// started, after a cut walk or count, adds nothing (architecture/inspect.md,
+// architecture/activity.md).
+func content(ctx context.Context, snapshot scan.Snapshot, v plan.View, opts inspect.Options, history activity.Options) contentFacts {
+	if v.Totals.Stopped != scan.StopNone {
+		return contentFacts{}
+	}
+	var (
+		wg        sync.WaitGroup
+		inspected inspect.Result
+		log       activity.Log
+	)
+	wg.Go(func() {
+		inspected = inspect.New().Inspect(ctx, inspect.Plan{Root: snapshot.Root, Dirs: snapshot.Dirs}, opts)
+	})
+	wg.Go(func() {
+		log = activity.Read(ctx, snapshot.Root, history)
+	})
+	wg.Wait()
+	ranked := activity.Rank(log, inspected.Files)
+	return contentFacts{inspect: &inspected, activity: &ranked}
+}
+
+// writeAgent writes the agent document of the run and gives the store its
+// tail. It
 // reports an encode failure rather than falling back to the visual view, so a
 // program never reads a layout it did not ask for.
-func writeAgent(out io.Writer, store cache.Store, root string, limit time.Duration, v plan.View) error {
-	doc, err := agent.Encode(agent.Request{Root: root, Limit: limit, View: v})
+func writeAgent(out io.Writer, store cache.Store, root string, limit time.Duration, v plan.View, facts contentFacts) error {
+	doc, err := agent.Encode(agent.Request{Root: root, Limit: limit, View: v, Inspect: facts.inspect, Activity: facts.activity})
 	if err != nil {
 		return fmt.Errorf("duls: %w", err)
 	}
 	if _, err := out.Write(append(doc, '\n')); err != nil {
 		return fmt.Errorf("write: %w", err)
 	}
-	_ = store.Flush(flushBudget)
+	store.Finish(storeTail)
 	return nil
 }
 
@@ -180,7 +279,6 @@ func openStore(opts Options, root string, req Request) cache.Store {
 	config := cache.Config{
 		Dir:     opts.cacheDir(),
 		Root:    root,
-		Cap:     storeCap,
 		Refresh: req.Refresh,
 	}
 	store, err := cache.Open(config)
@@ -233,41 +331,6 @@ func (s offsetSink) Publish(p scan.Progress) {
 	p.Files += s.files
 	p.Dirs += s.dirs
 	s.inner.Publish(p)
-}
-
-// live renders the frame's lines from the walk's fact set and the count's
-// progress, using the planner and the renderer of the answer (I15).
-type live struct {
-	mu       sync.Mutex
-	snapshot *scan.Snapshot
-	planner  plan.Planner
-	renderer view.Renderer
-	opts     view.Options
-}
-
-func (l *live) set(snapshot scan.Snapshot) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.snapshot = &snapshot
-}
-
-// lines draws the frame from the facts held right now: the walk's live tree,
-// then its snapshot with the count's progress. Every value the run has not
-// proved stays marked (architecture/view.md).
-func (l *live) lines(p scan.Progress) []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var snapshot scan.Snapshot
-	switch {
-	case p.Tree != nil:
-		snapshot = p.Tree()
-	case l.snapshot != nil:
-		snapshot = *l.snapshot
-	default:
-		snapshot = scan.Snapshot{Files: int(p.Files), Bytes: p.Bytes, Stopped: scan.StopDeadline}
-	}
-	measured := plan.Measured{Total: p.Lines, Measured: int(p.Files)}
-	return l.renderer.Lines(l.planner.Plan(snapshot, measured), l.opts)
 }
 
 // resolveRoot makes the requested directory absolute and resolves it, so a root

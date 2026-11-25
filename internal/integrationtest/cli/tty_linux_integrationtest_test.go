@@ -3,6 +3,7 @@
 package cli_test
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -12,10 +13,14 @@ import (
 
 // TestScenarioFrameIsErasedBeforeTheView proves a visual run that outlives the
 // trigger draws frames, erases them, and lands its complete answer where the
-// frame was: the tail after the last erase opens with the strip and carries the
-// footer the provisional frame never prints (I6, I12).
+// frame was: the tail after the last erase opens with the phase line, every
+// phase done, then the strip, and carries the footer the provisional frame
+// never prints (I6, I12).
+//
+// The frame paints when the walk begins, so a small tree is enough.
 func TestScenarioFrameIsErasedBeforeTheView(t *testing.T) {
-	root := wide(t, 40, 500)
+	t.Parallel()
+	root := wide(t, 4, 50)
 	writeRaw(t, root, "d0/pic.png", "a\n")
 	res := itest.RunOnTTY(t, root, 150, "-m", "0", "-t", "0", "-r", "0", root)
 	if res.Code != 0 || res.Stderr != "" {
@@ -24,19 +29,19 @@ func TestScenarioFrameIsErasedBeforeTheView(t *testing.T) {
 	if count := strings.Count(res.Stdout, "\x1b[1A"); count < 2 {
 		t.Fatalf("the run drew no frame to erase: %d cursor-ups", count)
 	}
-	cut := strings.LastIndex(res.Stdout, "\x1b[2K")
-	if cut < 0 {
+	frames, after, erased := itest.AfterErase(res.Stdout)
+	if !erased {
 		t.Fatalf("the run erased no frame: %q", res.Stdout)
 	}
-	if frame := itest.StripANSI(res.Stdout[:cut]); strings.Contains(frame, "skipped 1") {
+	if frame := itest.StripANSI(frames); strings.Contains(frame, "skipped 1") {
 		t.Fatalf("a frame stated the answer's footer: %q", frame)
 	}
-	tail := itest.StripANSI(res.Stdout[cut+len("\x1b[2K"):])
+	tail := itest.StripANSI(after)
 	body := strings.Split(strings.TrimSuffix(tail, "\n"), "\n")
-	if len(body) < 3 || !strings.HasPrefix(body[0], "█") {
-		t.Fatalf("the answer after the erase does not open with the strip: %q", body)
+	if len(body) < 4 || !strings.HasPrefix(body[1], "█") || itest.ClockRE.ReplaceAllString(body[0], "#s") != "  ✓ walk #s   ✓ count #s   ✓ inspect #s" {
+		t.Fatalf("the answer after the erase does not open with the phase line and the strip: %q", body)
 	}
-	answer := strings.Join(body[2:], "\n")
+	answer := strings.Join(body[3:], "\n")
 	if !strings.Contains(answer, "skipped 1") {
 		t.Fatalf("the answer after the erase = %q, want the run's footer", answer)
 	}
@@ -49,32 +54,35 @@ func TestScenarioFrameIsErasedBeforeTheView(t *testing.T) {
 // walk holds while it runs: a row marked a lower bound appears before the
 // answer, which no frame can show once the walk has returned and its facts are
 // final (I12, I15, architecture/frame.md).
+//
+// The tree must keep one walker busy for more than one frame interval. A
+// 300 ms deadline bounds the rest of the run, since phase 3 would otherwise
+// open every one of the 24000 files.
 func TestScenarioFrameDrawsTheViewItIsBuilding(t *testing.T) {
+	t.Parallel()
 	root := nest(t, 30, 4, 200)
-	res := itest.RunOnTTY(t, root, 150, "-m", "0", "-t", "0", "-r", "0", root)
+	res := itest.RunOnTTY(t, root, 150, "-m", "0", "-t", "300ms", "-r", "0", root)
 	if res.Code != 0 || res.Stderr != "" {
 		t.Fatalf("duls = %d, %q; want 0", res.Code, res.Stderr)
 	}
-	cut := strings.LastIndex(res.Stdout, "\x1b[2K")
-	if cut < 0 {
+	drawn, _, erased := itest.AfterErase(res.Stdout)
+	if !erased {
 		t.Fatalf("the run drew no frame: %q", res.Stdout)
 	}
-	frames := itest.StripANSI(res.Stdout[:cut])
-	for line := range strings.SplitSeq(frames, "\n") {
-		if strings.Contains(line, "■") && strings.Contains(line, "d0") && strings.Contains(line, "~") {
+	rows := itest.FrameRows(itest.StripANSI(drawn))
+	for _, row := range rows {
+		if strings.HasPrefix(row, "  ■ ") && strings.Contains(row, "~") {
 			return
 		}
 	}
-	t.Fatalf("no frame drew a row of the facts the walk held:\n%s", frames)
+	t.Fatalf("no frame drew a row of the facts the walk held:\n%s", strings.Join(rows, "\n"))
 }
 
 // answer is the view a visual run wrote last: everything after the frame's
 // final erase, or the whole stream when no frame was drawn.
 func answer(styled string) string {
-	if cut := strings.LastIndex(styled, "\x1b[2K"); cut >= 0 {
-		return styled[cut+len("\x1b[2K"):]
-	}
-	return styled
+	_, after, _ := itest.AfterErase(styled)
+	return after
 }
 
 // TestScenarioVisualViewAdaptsToTheTerminal proves the form gate and the width
@@ -101,7 +109,7 @@ func TestScenarioVisualViewAdaptsToTheTerminal(t *testing.T) {
 				t.Fatalf("a terminal got no styled strip: %q", res.Stdout)
 			}
 			lines := strings.Split(strings.TrimSuffix(itest.StripANSI(answer(res.Stdout)), "\n"), "\n")
-			if got := utf8.RuneCountInString(lines[0]); got != tt.width {
+			if got := utf8.RuneCountInString(lines[1]); got != tt.width {
 				t.Fatalf("strip is %d columns, want the %d of the clamped width", got, tt.width)
 			}
 			for _, line := range lines {
@@ -112,3 +120,32 @@ func TestScenarioVisualViewAdaptsToTheTerminal(t *testing.T) {
 		})
 	}
 }
+
+// TestScenarioKeyPressedDuringTheFrameLeavesNoResidue proves a key pressed
+// while the frame is live never shifts it: the terminal does not echo it, so
+// an Enter on the bottom row cannot scroll the screen under the frame. The
+// stream is replayed on a 24-row screen whose cursor starts on the bottom row,
+// where an echoed line feed would scroll the frame's top line out of its
+// reach; the screen must end with the answer's phase line alone
+// (architecture/frame.md).
+func TestScenarioKeyPressedDuringTheFrameLeavesNoResidue(t *testing.T) {
+	t.Parallel()
+	root := nest(t, 30, 4, 200)
+	res := itest.RunOnTTYTyping(t, root, 150, "\r", "-m", "0", "-t", "300ms", "-r", "0", root)
+	if res.Code != 0 || res.Stderr != "" {
+		t.Fatalf("duls = %d, %q; want 0", res.Code, res.Stderr)
+	}
+	screen := itest.Screen(itest.StripANSI(res.Stdout), 24, 23)
+	var phases []string
+	for _, row := range screen {
+		if phaseRow.MatchString(row) {
+			phases = append(phases, row)
+		}
+	}
+	if len(phases) != 1 {
+		t.Fatalf("the screen holds %d phase lines, want the answer's alone:\n%s", len(phases), strings.Join(screen, "\n"))
+	}
+}
+
+// phaseRow is a row that is a phase line, live or answered.
+var phaseRow = regexp.MustCompile(`^  [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏·✓◐–] (walk|count|inspect)`)

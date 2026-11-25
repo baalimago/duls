@@ -11,15 +11,17 @@ view's peek column can show, or how progress reaches the frame.
 
 | File | Purpose |
 |------|---------|
-| `internal/scan/walk.go` | `Mode`, `Preset`, `WalkOptions`, `Walk`, `Snapshot`, `Dir`, `Child`, `Witness`, `Stop`, `Sink`, `Progress`, `Phase`. |
+| `internal/scan/walk.go` | `Mode`, `Preset`, `WalkOptions`, `Walk`, `Snapshot`, `Dir`, `Child`, `Witness`, `Stop`, `StopOf`, `Sink`, `Progress`, `Phase`. |
 | `internal/scan/witness_linux.go` | `WitnessOf`: `dev`, `ino`, `size`, `mtime` and `ctime` from a `Stat_t`. |
 | `internal/scan/witness_other.go` | The portable fallback witness. |
 | `internal/scan/filesystem.go` | `Filesystem`: the device's total, used and available bytes. |
 | `internal/scan/filesystem_linux.go` | `FilesystemOf`: `statfs` on the root. |
 | `internal/scan/filesystem_other.go` | The fallback that reports no device usage. |
 | `internal/scan/exclude.go` | `Exclude`, `NewExclude`, `Verdict`, `PatternError`: the exclude patterns, compiled once under glibc `fnmatch(pattern, path, 0)`. |
+| `internal/scan/open.go`, `open_unix.go`, `open_other.go` | `OpenRegular`, `ErrNotRegular`: the safe opener the count and phase 3 share; `readDir`, `vanished`: the walk's no-follow listing and its test for a path that is gone or swapped. |
+| `internal/scan/relist.go` | `Relist`, `Relisted`, `ErrChanged`: a walked directory listed again through the root, only while its witness matches; the count and phase 3 share it. |
 | `internal/role/role.go` | `Ext`: the extension `Snapshot.Types` counts; `Of`: the role each counted file adds to `Snapshot.Roles` (architecture/role.md). |
-| `internal/app/run.go` | The walk's one caller: `Preset`, `Walk`, `FilesystemOf`, and the sink it passes. `cmd/duls` calls `NewExclude`, and `internal/measure` applies the same `Exclude`. |
+| `internal/app/run.go` | The walk's one caller: `Preset`, `Walk`, `FilesystemOf`, and the sink it passes. `cmd/duls` calls `NewExclude`, and `internal/measure` and `internal/inspect` apply the same `Exclude`. |
 
 ## Flow
 
@@ -62,7 +64,8 @@ counts the directories whose listing was refused.
 
 A refused directory is not read, so it holds no fact and never appears in
 `Dirs` or `Kids`; its path is a frontier path, so every ancestor's totals are
-lower bounds. A directory that vanished before its listing, and an entry whose
+lower bounds. A directory that vanished before its listing, or was swapped for
+a file, a FIFO or a symlink since its parent was listed, and an entry whose
 `lstat` reports that it is gone, is abandoned without a fact and without a
 count: the tree no longer holds it.
 
@@ -123,30 +126,52 @@ lower bound without being named.
 The queue holds directory paths only. A worker holds one listing and one
 buffer, and a file's facts fold into its directory as it is read.
 
-## The two stops
+## The stops
 
-Only two events end the walk before it finishes.
-
-`context.DeadlineExceeded` returns the facts held, `Stopped: StopDeadline`,
-and a nil error. `Snapshot.Frontier` then names every open subtree, and the
-view declares a partial view. The files the walk counted inside an open
-subtree are held too: they fold into their ancestors as lower bounds, so the
-answer states the work the run did and not less.
-
-`context.Canceled` returns a wrapped error and no snapshot.
+Only an end of the run's context ends the walk before it finishes, and it has
+two causes with one code path. A spent deadline returns the facts held with
+`Stopped: StopDeadline`; an interrupt, which ends the context with
+`context.Canceled`, returns them with `Stopped: StopInterrupt`. Both return a
+nil error, and `StopOf(ctx)` names the cause; the count and phase 3 use it
+too. `Snapshot.Frontier` then names every open subtree, and the view declares
+a partial view. The files the walk counted inside an open subtree are held
+too: they fold into their ancestors as lower bounds, so the answer states the
+work the run did and not less.
 
 A refusal does not stop the walk: the refused subtree is abandoned, the walk
 continues, and `Stopped` stays `StopNone` while its path stays in `Frontier`.
 A run can therefore declare a lower bound without naming a stopped phase.
 
 Every goroutine the walk started has exited before it returns, on success, on
-error, on deadline, and on cancel. A syscall blocked in the kernel is outside
+error, on deadline, and on interrupt. A syscall blocked in the kernel is outside
 the tool's control.
 
 ## Policies
 
 Only `readdir` and `lstat` are used. The walk never opens a regular file, so
-phase 1 costs metadata only.
+phase 1 costs metadata only. It lists a directory through `readDir`, which
+opens it with `O_NOFOLLOW|O_NONBLOCK` and checks it is a directory, so a
+directory swapped for a symlink between its `lstat` and its listing is not
+followed and one swapped for a FIFO is not waited on.
+
+`OpenRegular` is the package's opener for the phases that read content: on
+unix it opens with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK`, so a final symlink fails
+with `ELOOP`, a socket with `ENXIO`, and a FIFO opens without waiting for a
+writer; then it `fstat`s and refuses anything but a regular file. Each refusal
+wraps `ErrNotRegular`. On other platforms it opens and then checks the mode.
+`Dir.Witness` is the directory's `lstat` before its listing. `Relist` lists a
+walked directory again for the count and phase 3. It opens the directory in
+one call as `path/.` (`os.OpenInRoot`), which the kernel resolves only through
+a directory, so a FIFO swapped in for it is never waited on, and returns
+`ErrChanged` unless its `fstat` is still a directory with the walk's witness:
+device and inode first, so a path swapped for a symlink cannot pass it off as
+another directory. Then it reads the entries sorted by name; because the
+directory was opened inside an `os.Root`, reading it stats each entry through
+the directory itself (`fstatat`), once, and each entry's `Info` is that stat,
+so no entry stat leaves the directory. A path from the root through
+`os.Root` would open every directory on the way, about 4x slower per entry on
+a deep tree. A directory that is gone, refused, swapped or changed is
+`ErrChanged`, which its callers state as a fact.
 
 Hidden entries are skipped unless `WalkOptions.All` is set. A symlink below
 the root is never followed. A directory on another device than the root's is
@@ -154,12 +179,20 @@ not entered, so a mounted filesystem never leaks its entries, its apparent
 sizes or its network latency into the view. A special file is never counted.
 Only regular files count.
 
-A root that is not a directory, a root that cannot be read, a directory whose
-`lstat` fails, or a child that cannot be stat'ed returns a wrapped error and no
-snapshot. The first failure cancels the remaining work. Two cases are not
-failures: a directory below the root whose listing is refused for permission is
-abandoned and counted in `UnreadableDirs`, and an entry that is gone by the time
-the walk reaches it is skipped. No other error is classified as permission.
+A root that is not a directory, a root that cannot be read, and any other
+failure to stat or list a directory or an entry returns a wrapped error and no
+snapshot. The first failure cancels the remaining work. Three cases are not
+failures (`(*walk).lost`): a directory below the root whose `lstat` or listing
+is refused for permission is abandoned and counted in `UnreadableDirs`; a
+directory below the root that vanished, or was swapped for a file or a
+symlink (`ENOENT`, `ENOTDIR`, `ELOOP`, or not a directory), is abandoned; and an
+entry that is gone by the time the walk stats it is skipped. A running build
+creates and deletes directories all the time, so none of this may end a run.
+An entry below the root whose `lstat` or listing fails with `EIO` (a failing
+disk) is skipped too: `Snapshot.IOErrors` counts it, and its directory is put
+in `Frontier`, so that row and every total above it are lower bounds.
+`WalkOptions.Lstat` is the stat the walk uses, `os.Lstat` unless a test
+injects an `EIO`.
 
 `WalkOptions.Exclude` holds the compiled exclude patterns. `(*walk).list`
 checks each entry in this order: the hidden rule, `Skip`, the type readdir
@@ -230,5 +263,7 @@ its facts are the walk's snapshot.
 ## Related
 
 - [measure.md](./measure.md): phase 2, which reads content.
+- [inspect.md](./inspect.md): phase 3, which lists `Dirs` again with the same
+  filters and checks each `Dir.Witness` before it lists.
 - [plan.md](./plan.md): how the fact set becomes rows.
 - [frame.md](./frame.md): the sink a visual run passes.

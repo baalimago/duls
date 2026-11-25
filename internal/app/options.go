@@ -5,9 +5,11 @@ package app
 import (
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/baalimago/duls/internal/tui"
 )
@@ -27,6 +29,14 @@ type Options struct {
 	Form func(io.Writer) tui.Form
 	// Width is the test seam for the view's width; nil asks the stream.
 	Width func(io.Writer) int
+	// Height is the test seam for the terminal's rows; nil asks the stream.
+	Height func(io.Writer) int
+	// Now is the test seam for the clock of the phase line and the frame;
+	// nil is the wall clock.
+	Now func() time.Time
+	// Lstat is the test seam for the walk's stat, through which a test
+	// injects a failing disk's EIO; nil is os.Lstat.
+	Lstat func(string) (fs.FileInfo, error)
 }
 
 // Out is the view's stream: Stdout, or the process stdout when unset.
@@ -86,6 +96,20 @@ func (o Options) widthOf(w io.Writer) int {
 	return tui.Width(w)
 }
 
+func (o Options) heightOf(w io.Writer) int {
+	if o.Height != nil {
+		return o.Height(w)
+	}
+	return tui.Height(w)
+}
+
+func (o Options) clock() func() time.Time {
+	if o.Now != nil {
+		return o.Now
+	}
+	return time.Now
+}
+
 // EnvLookup returns a getenv over env, the process environment as KEY=value
 // pairs, with the last value winning.
 func EnvLookup(env []string) func(string) string {
@@ -93,8 +117,8 @@ func EnvLookup(env []string) func(string) string {
 	return func(name string) string { return values[name] }
 }
 
-// cacheDir is the record store's root: $XDG_CACHE_HOME/duls/v1, or
-// $HOME/.cache/duls/v1 when XDG_CACHE_HOME is unset, as the XDG base directory
+// cacheDir is the record store's root: $XDG_CACHE_HOME/duls/v2, or
+// $HOME/.cache/duls/v2 when XDG_CACHE_HOME is unset, as the XDG base directory
 // spec says. It is empty, which means the store is off, only when both are
 // unset (CLI.7).
 func (o Options) cacheDir() string {
@@ -107,7 +131,7 @@ func (o Options) cacheDir() string {
 		}
 		base = filepath.Join(home, ".cache")
 	}
-	return filepath.Join(base, "duls", "v1")
+	return filepath.Join(base, "duls", "v2")
 }
 
 func environ(env []string) map[string]string {

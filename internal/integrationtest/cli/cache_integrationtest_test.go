@@ -50,7 +50,7 @@ func TestScenarioStoreFallsBackToHome(t *testing.T) {
 	if strings.Contains(first.Stdout, "cache reused") || !strings.HasSuffix(second.Stdout, "  cache reused\n") {
 		t.Fatalf("first =\n%s\nsecond =\n%s\nwant a cold run and a warm one", first.Stdout, second.Stdout)
 	}
-	if files := storeFiles(t, filepath.Join(home, ".cache", "duls", "v1")); len(files) == 0 {
+	if files := storeFiles(t, filepath.Join(home, ".cache", "duls", "v2")); len(files) == 0 {
 		t.Fatal("the fallback store wrote nothing under $HOME/.cache")
 	}
 }
@@ -123,8 +123,8 @@ func TestScenarioEnvironmentIsolation(t *testing.T) {
 }
 
 // TestScenarioStoreUnderTheRootIsSkipped proves the tool never finds itself: a
-// store inside the scanned root stays in use, and the walk leaves its directory
-// out of the view.
+// store inside the scanned root stays in use, and the walk and phase 3 leave
+// its directory out of the view and the document.
 func TestScenarioStoreUnderTheRootIsSkipped(t *testing.T) {
 	t.Parallel()
 	root := settled(t, fixture(t))
@@ -146,5 +146,9 @@ func TestScenarioStoreUnderTheRootIsSkipped(t *testing.T) {
 	}
 	if got := strings.TrimSuffix(second.Stdout, "  cache reused\n"); got != first.Stdout || got == second.Stdout {
 		t.Fatalf("second run =\n%s\nwant the first run's view plus the cache token", second.Stdout)
+	}
+	doc := decodeAgent(t, itest.RunEnv(t, root, env, root))
+	if a := doc.Accounting; a.Inspected == nil || *a.Inspected != 6 || len(doc.Inspect.Kinds) != 1 || doc.Inspect.Kinds[0].Files != 6 {
+		t.Fatalf("accounting = %+v, inspect = %+v; want the six fixture notes inspected and no store file", a, doc.Inspect)
 	}
 }

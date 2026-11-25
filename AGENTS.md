@@ -35,10 +35,12 @@ initial pull materializes a notebook into an empty directory, plus a line that
 splits the lines by role. It walks one
 directory without reading content, counts the lines of the files the view
 can show, builds an outline of the largest entries, and answers a colour
-terminal with the visual view and a pipe with a JSON document. It has no
+terminal with the visual view and a pipe with a JSON document. The document
+also carries phase 3: measured facts read from file content (kinds, per-kind
+facts, exact duplicates, notes) inside the same deadline. It has no
 server, no network, and no configuration file of its own; it reads the
 pattern files `-X` names. The only state beyond the directory it reads is a
-cache of measured line counts.
+cache of proven facts: line counts and phase 3's per-file facts.
 
 The contract is split by concern under [`architecture/`](architecture/README.md).
 Two forms share one set of facts. **Visual** is what a person at a colour
@@ -64,7 +66,7 @@ document, and `-json` always does.
                        |
                        v
 +--------------------------------------------------------------+
-|  internal/app: resolve | walk | count | plan | answer | store|
+|  internal/app: resolve|walk|count|plan|inspect|answer|store  |
 +------+----------------+-----------+----------+----------------+
        |                |           |          |
        v                v           v          v
@@ -85,11 +87,20 @@ document, and `-json` always does.
                  | windows    |  | erase        |  | width      |  | accounting   |
                  +------------+  +--------------+  +------------+  +--------------+
 
-                 +------------+
-                 | internal/  |  role.Of: a file's role from its path,
-                 | role       |  called by internal/scan and
-                 | path rules |  internal/measure
-                 +------------+
+                 +------------+  +--------------+
+                 | internal/  |  | internal/    |  phase 3: orchestrator and
+                 | role       |  | inspect      |  workers; kind, per-kind
+                 | path rules |  | kinds, dups, |  facts, duplicates, notes;
+                 +------------+  | notes        |  read by internal/agent
+                                 +--------------+
+                                 +--------------+
+                                 | internal/    |  phase 3's second producer:
+                                 | activity     |  git log, read-only, beside
+                                 | git, ranking |  inspect; ranks at the join
+                                 +--------------+
+
+role.Of, a file's role from its path, is called by internal/scan,
+internal/measure and internal/inspect.
 ```
 
 Runtime layout:
@@ -111,23 +122,33 @@ pattern files        -X FILE, read once during Parse; never written
 
 ```text
 duls/
-|-- main.go                  entry point: cli.Run over os.Args
+|-- main.go                  entry point: cli.Run over os.Args; SIGINT ends ctx
 |-- cmd/duls/                the command: Command, Parse, Run, helpText
 |-- internal/
+|   |-- activity/            Read, Rank, Log, Result, Status, Source: phase 3's
+|   |                        read-only git log and what is hot
 |   |-- app/                 process body: Options, Run, Request, countSink,
-|   |                        openStore, resolveRoot, writeAgent, Version
-|   |-- agent/               Encode, Document, Totals, Accounting, entries
-|   |-- cache/               Open, Store, FileLines, StoreFact, Flush, Close
+|   |                        openStore, resolveRoot, content, writeAgent,
+|   |                        Version
+|   |-- agent/               Encode, Document, Totals, Accounting, entries,
+|   |                        Inspect
+|   |-- cache/               Open, Store, LinesIn, FactsIn, StoreFact, StoreFile,
+|   |                        Finish, Close: the global fact store and its writer
 |   |-- cli/                 the router: Run, withProcessEnv, the command view
-|   |-- frame/               New, Rasterizer, Publish, Erase
+|   |-- frame/               New, Rasterizer, Request, Start, Erase
+|   |-- inspect/             Inspector, Inspect, Plan, Options, Result, Sink:
+|   |                        phase 3, the content pass
 |   |-- measure/             Counter, Count, Plan, Options, Result, Fact
 |   |-- plan/                Planner, Plan, View, Entry, Totals, Measured
 |   |-- role/                Of, Role, Count, Tally: a file's role from its path
-|   |-- scan/                Walker, Walk, Snapshot, Dir, Sink, Preset, Exclude
-|   |-- tui/                 Form, DetectForm, Style, DepthOf, IsTerminal, Width
-|   |-- view/                Renderer, Lines, Options
+|   |-- scan/                Walker, Walk, Snapshot, Dir, Sink, Preset, Exclude,
+|   |                        OpenRegular
+|   |-- tui/                 Form, DetectForm, Style, DepthOf, IsTerminal, Width,
+|   |                        Height
+|   |-- view/                Renderer, Lines, PhaseLine, Sections, Options
 |   `-- integrationtest/
-|       |-- itest/           the black-box toolkit: build once, run, PTY
+|       |-- itest/           the black-box toolkit: build once, run, PTY,
+|       |                    interrupt runners, the stand-in for git
 |       `-- cli/             the behavioral scenarios
 |-- architecture/            one doc per concern; index in README.md
 |-- img/                     the demo recording: tape, setup, fixture notebook, gif
@@ -158,13 +179,14 @@ cli.Run
     command.Run         --version -> "duls <version>\n"
                         else app.Run
 
-app.Run
-  ctx.Err?             return the wrapped cancellation
+app.Run                 ctx ends on the deadline or the first SIGINT; either
+                        cuts the running phase, and the answer states it
   resolveRoot          empty -> ".", relative -> cwd join, absolute -> clean,
                         EvalSymlinks so a linked root is walked as its target
   os.Stat              a missing path or a non-directory is an error
   scan.Preset          mode -> workers, read buffer, nice
-  frame.New            enabled only for the visual form
+  frame.New            enabled only for the visual form; its ticker repaints
+                        the phase line every 100 ms until the erase
   cache.Open           disabled when the store cannot or must not exist
   scan.Walk            phase 1: readdir and lstat only; hidden skipped unless
                         --all; excluded entries left out and counted; regular
@@ -175,17 +197,28 @@ app.Run
   measure.Count        phase 2: fixed order, policy, witness, proof, lines
                         per role
   plan.Plan            rows: byte order, promote, fold, peek, totals
+  content              phase 3 when phases 1 and 2 finished, in both forms,
+                        its producers joined; inspect.Inspect -> kinds,
+                        facts, duplicates, notes (its sink feeds the frame);
+                        activity.Read -> git log, read only; activity.Rank
+                        at the join
   agent form           agent.Encode -> one JSON document
-  visual form          view.Lines width clamp [40,150], then frame.Erase
-                        before the first byte of the answer
+  visual form          the phase line, view.Lines (width clamp [40,150]) and
+                        view.Sections, then frame.Erase before the first byte
+                        of the answer
   io.WriteString       stdout; a write failure is an error
-  store.Flush, Close   after the answer, and a failure is a miss
+  store.Finish(1s)     after the answer: the writer's tail, and a failure is a
+                        miss
 ```
 
 ## Startup Wiring (`main.go`)
 
-`main.go` is one call: `os.Exit(cli.Run(ctx, os.Args, app.Options{Stdout:
-os.Stdout, Stderr: os.Stderr}))`. The router owns the command line:
+`main.go` derives the run's context from SIGINT (`signal.NotifyContext`), and
+after the first interrupt restores the default handling
+(`context.AfterFunc(ctx, stop)`), so a second one kills the process at once.
+SIGTERM is not handled. Then it makes one call: `os.Exit(cli.Run(ctx,
+os.Args, app.Options{Stdout: os.Stdout, Stderr: os.Stderr}))`. The router owns
+the command line:
 
 1. **Fill the environment.** A nil `Options.Env` becomes `os.Environ()`, so
    the process and the form gate read the same variables. Tests pass their
@@ -201,7 +234,10 @@ os.Stdout, Stderr: os.Stderr}))`. The router owns the command line:
    exit 1. No stack trace, no log record, no second line.
 
 `app.Version` is the one package-level variable; the others are read-only
-lookup tables (`role`'s rule tables, `measure.deniedExtensions`, `view.units`).
+lookup tables (`role`'s rule tables, `measure.deniedExtensions`, `view.units`,
+`inspect`'s kind and unit names and `byExtension` and `officeExtensions`,
+`scan`'s stop names, `activity`'s status, source and anchor names and its
+`safety` flags).
 The linker injects `app.Version` through
 `-X github.com/baalimago/duls/internal/app.Version`; a development build
 keeps `0.1.0-dev`. Every other dependency is injected.
@@ -247,13 +283,23 @@ architecture, and a change that touches one updates the matching doc under
 
 - The answer is a pure function of the facts and the completeness it declares:
   the same facts produce the same output on every platform. A run that reused
-  stored facts says so, and a cut run is a declared partial view.
+  stored facts says so, and a cut run is a declared partial view. The one
+  exception is the visual form's phase line, which states each phase's
+  elapsed time.
 - A file's lines follow the LF rule: one per LF, plus the final run when the
   content does not end in LF; empty content has zero lines; a CR is part of
   its line.
-- Phase 1 opens no file. A walk failure returns an error and no partial view.
-  A permission-refused directory below the root is not a walk failure: it is a
-  declared open subtree, and a vanished entry is skipped.
+- Phase 1 opens no file. A walk failure returns an error and no partial view,
+  except for an I/O error (`EIO`, a failing disk) below the root: in every
+  phase that entry is skipped and counted in one counter (`ioErrors`, `io
+  errors N`), apart from permission refusals, and while it is above zero no
+  total claims to be exact. The root failing stays an error. A
+  permission-refused directory below the root is not a walk failure: it is a
+  declared open subtree; a vanished entry, and a directory below the root that
+  vanished or was swapped for a file or a symlink, is skipped. After the walk,
+  the count and phase 3 list each directory again only while it is the one
+  the walk listed (`scan.Relist`); one that is gone, refused, swapped or
+  changed is a counted fact (`changedDirs`, `skippedDirs`), never an error.
 - Size is bytes. Rows are ordered and shared by `st_size`, and a row's share is
   never a different quantity from its size column.
 - No unknown cell and no false zero: a value the run cannot prove renders `?`
@@ -262,17 +308,19 @@ architecture, and a change that touches one updates the matching doc under
   the output. A refused directory leaves its subtree open, so every total above
   it is a lower bound and the footer counts it.
 - The footer and `accounting` are facts about this run: the phase that
-  stopped, the limit it obeyed, the counts, the exclusion patterns it obeyed,
-  and the cache token. Never elapsed
-  time, never an age. A run whose totals are lower bounds also states the root's
-  device, the figure `df` prints, because the device allocates what the walk
-  could not reach; an exact run states none.
+  stopped and its cause (a deadline, with the limit it obeyed, or an
+  interrupt), the counts, the exclusion patterns it obeyed,
+  and the cache token. Never elapsed time, never an age: elapsed time appears
+  only in the visual form's phase line. A run whose totals are lower bounds
+  also states the root's device, the figure `df` prints, because the device
+  allocates what the walk could not reach; an exact run states none.
 - The agent document carries no escape sequence and every number in it is the
   plan's exact value; `-bytes` changes the visual form only. A non-terminal
   stream, a non-empty `NO_COLOR`, and `-json` all select it, and such a stream
   never gets a frame.
-- The visual form adds presentation, never a fact: colour, the strip, its
-  blank line, the boxes, and SI units over the same facts.
+- The visual form adds presentation over the same facts: colour, the strip,
+  its blank line, the boxes, and SI units. Its phase line adds the one fact the
+  document does not carry: each phase's state and elapsed time.
 - The walk never follows a symlink below the root and never opens a special
   file. A root named through a symlink is resolved. Hidden entries are
   skipped unless `--all` is set. Entries an exclude pattern matches are left
@@ -281,27 +329,66 @@ architecture, and a change that touches one updates the matching doc under
   root's is not entered, and the footer counts it.
 - The bounds are constants: at most 8 entries, at most 6 largest children per
   entry. No flag changes them.
-- The visual layout is the one slivingdoc prints for an initial pull plus the
-  role line, which slivingdoc does not print. A scenario pins it at 150
-  columns; the document carries the same facts.
+- The visual layout is, top to bottom: the phase line; the view slivingdoc
+  prints for an initial pull plus the role line, which slivingdoc does not
+  print; then, after a blank line, phase 3's sections (its accounting, at most
+  8 kind bars in one neutral accent, never a row colour, the hot line, and
+  after another blank line at most 8 notes). A scenario pins it at 150 columns
+  with the phase line's times masked; the document carries the same facts.
 - A file's role is a function of its path below the root alone, never of its
   content (architecture/role.md).
 - The cache is derived state: deleting it changes only speed and the footer's
   cache token. A cache failure is a miss, never an error line or an exit code.
   A run never shows its store: a store inside the scanned root is left out of
-  the walk, and a root inside the store disables the store.
-- A spent deadline renders what is held and exits 0; a cancelled context is an
-  error with no view. The frame is erased before the first byte of the answer.
-- Every goroutine the walk or the count starts has exited before it returns,
-  on success, on error, on deadline, and on cancel.
+  the walk, and a root inside the store disables the store. Every proven fact
+  (line counts, phase 3's per-file facts) goes to a background writer as it
+  is proven; offering never blocks the scan, and the writer yields to it.
+  After the answer the run gives the writer at most 1 s, on every end, and
+  what is not written is not cached. A reused fact matches its file's witness
+  and is at most `--refresh` old, 7 days by default: the witness proves the
+  file unchanged, the window only bounds how long. The store never exceeds
+  256 MiB plus one 64 KiB batch per shard (architecture/cache.md).
+- Any end of the run's context, a spent deadline or the first SIGINT, cuts the
+  running phase through one code path (`scan.StopOf`): the run renders what is
+  held, names the phase and the cause (`deadline` with its limit, or
+  `interrupt`), and exits 0 with no error line. A second SIGINT kills the
+  process. The frame is erased before the first byte of the answer, and the
+  answer prints whole where the frame was; while the frame is live the
+  terminal does not echo typed keys, so no key can move the screen under it; the frame's ticker goroutine has
+  exited before `app.Run` returns, on every path. A frame taller than the
+  terminal shrinks to the phase line, the strip and the totals.
+- Every goroutine the walk, the count or phase 3 starts has exited before it
+  returns, on success, on error, on deadline, and on interrupt.
+- Phase 3 is measured only: it parses headers, counts, and hashes, with no
+  model and no network. It reads content inside the root only: it lists
+  through an `os.Root`, opens files with `scan.OpenRegular`, and stops a link
+  check at the first symlink. It lists the walk's directories with the walk's
+  filters, and only while a directory's witness still matches the walk's, so
+  it never reads a file the walk did not count. It starts only when the walk
+  and the count finished. A pass that never started adds nothing; a cut pass
+  states the facts it folded whole. A failure in it is a counted fact, never
+  an error, and its document is bounded (architecture/inspect.md).
 - A function that returns an error never panics, and a failure is returned,
   never logged.
+- duls runs one external program, `git`, read-only, and never lets a
+  repository's configuration run a program: `rev-parse` and `log` with
+  `--no-pager`, `--no-ext-diff`, `--no-textconv`, `--no-mailmap`,
+  `core.fsmonitor=false`, `log.showSignature=false`, `GIT_OPTIONAL_LOCKS=0`,
+  `GIT_TERMINAL_PROMPT=0`, and `GIT_ALLOW_PROTOCOL=none`, which refuses every
+  transport, and so every lazy fetch, on every git since 2.6.1. The global
+  `--no-lazy-fetch` and `GIT_NO_LAZY_FETCH=1` stop the fetch itself on git
+  2.45 and later; an older git rejects the flag, which is `failed` and the
+  fallback. git runs under its own cap, `Cap` (60 s), whatever the run's
+  deadline. A git that is absent, refused, shallow, failed or cut is a stated
+  fact and a fallback, never an error (architecture/activity.md).
 - The MCP, storage, network, and configuration surfaces do not exist here.
-  duls reads one directory, and the pattern files `-X` names, and writes one
-  view; a feature that needs more belongs in another tool.
+  duls reads one directory, and the pattern files `-X` names, runs `git`
+  read-only on it, and writes one view; a feature that needs more belongs in
+  another tool.
 
 **Exit codes.** The categories are stable API: 0 for a printed view, a declared
-partial view, help, and version; 1 for every failure. Error text can change.
+partial view (a deadline or an interrupt), help, and version; 1 for every
+failure. Error text can change.
 The exit code and the one-line stderr contract must not.
 
 ## Duplication policy
@@ -390,9 +477,12 @@ ensure that the test passes for each new modification.
 A `testing.Short()` guard or a second "full gate" command is the same cheat
 wearing a different hat: it advertises a fast path that hides coverage. The
 only legitimate skip is a genuine platform capability the host cannot
-provide, and it must name that capability. The pseudo-terminal scenarios skip
-with `a pseudo-terminal is required: <cause>` when `/dev/ptmx` is absent; no
-other skip is allowed.
+provide, and it must name that capability. Two skips exist, and no other is
+allowed: the pseudo-terminal scenarios skip with `a pseudo-terminal is
+required: <cause>` when `/dev/ptmx` is absent, and
+`TestScenarioActivityReadsARealRepository`, the one test that needs the real
+git, skips with `git is required: <cause>` when `exec.LookPath("git")` fails.
+The stand-in git scenarios never skip.
 
 **Testing coverage** must stay above 70 %. 90 % is preferred; the tree is at
 90 % today. `make cover` opens the profile from the last run.
