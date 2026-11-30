@@ -1,6 +1,6 @@
 # `duls` - The filetree inspector
 
-Test coverage: 92.0% 😍👌
+Test coverage: 93.8% 😍👌
 
 <div align="center">
   <img src="img/duls-demo.gif" alt="Hyper-optimized filetree inspector. Focusing on whats important, within when you want it.">
