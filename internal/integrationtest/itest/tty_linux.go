@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -22,9 +23,8 @@ func RunOnTTY(t *testing.T, dir string, cols int, args ...string) Result {
 	return RunOnTTYEnv(t, dir, cols, nil, args...)
 }
 
-// RunVisual runs duls on a pseudo-terminal and returns the answer as its
-// layout text: the frame erased, the strip and its blank line dropped, every
-// escape byte gone, and every row box turned back into its margin (Layout).
+// RunVisual runs duls on a pseudo-terminal and returns the size view of the
+// answer as text (Layout).
 func RunVisual(t *testing.T, dir string, cols int, args ...string) Result {
 	t.Helper()
 	return RunVisualEnv(t, dir, cols, nil, args...)
@@ -42,6 +42,49 @@ func RunVisualEnv(t *testing.T, dir string, cols int, env []string, args ...stri
 // RunOnTTYEnv runs duls on a pseudo-terminal with env over the sanitized
 // environment.
 func RunOnTTYEnv(t *testing.T, dir string, cols int, env []string, args ...string) Result {
+	t.Helper()
+	return runOnTTY(t, dir, cols, env, nil, args...)
+}
+
+// RunOnTTYInterrupted runs duls on a pseudo-terminal and sends it one SIGINT
+// once it holds a regular file below watch open. The walk opens no file, so
+// an open file proves a later phase is under way and the handler installed;
+// the first frame is no such proof, since it is drawn while the walk runs.
+func RunOnTTYInterrupted(t *testing.T, dir, watch string, cols int, args ...string) Result {
+	t.Helper()
+	var signalled chan bool
+	res := runOnTTY(t, dir, cols, nil, func(cmd *exec.Cmd, _ *os.File) {
+		signalled = make(chan bool, 1)
+		go func() {
+			ok := holdsOpen(cmd.Process.Pid, watch, 10*time.Second)
+			if ok {
+				_ = cmd.Process.Signal(os.Interrupt)
+			}
+			signalled <- ok
+		}()
+	}, args...)
+	if signalled == nil {
+		t.Fatal("duls wrote nothing to the terminal")
+	}
+	if !<-signalled {
+		t.Fatalf("duls never opened a file below %s", watch)
+	}
+	return res
+}
+
+// RunOnTTYTyping runs duls on a pseudo-terminal and types keys into it when
+// its first bytes arrive, as a person pressing a key while the frame is live.
+// Whatever the terminal echoes lands in the captured stream.
+func RunOnTTYTyping(t *testing.T, dir string, cols int, keys string, args ...string) Result {
+	t.Helper()
+	return runOnTTY(t, dir, cols, nil, func(_ *exec.Cmd, master *os.File) {
+		_, _ = master.WriteString(keys)
+	}, args...)
+}
+
+// runOnTTY runs duls on a pseudo-terminal; first, when set, runs once when
+// duls's first bytes arrive.
+func runOnTTY(t *testing.T, dir string, cols int, env []string, first func(*exec.Cmd, *os.File), args ...string) Result {
 	t.Helper()
 	master, slave := openPTY(t)
 	defer master.Close()
@@ -83,6 +126,9 @@ func RunOnTTYEnv(t *testing.T, dir string, cols int, env []string, args ...strin
 		for {
 			n, err := master.Read(buf)
 			if n > 0 {
+				if first != nil && b.Len() == 0 {
+					first(cmd, master)
+				}
 				b.Write(buf[:n])
 			}
 			if err != nil {

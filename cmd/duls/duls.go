@@ -67,7 +67,7 @@ func Command(opts app.Options) *command {
 	fs.SetOutput(io.Discard)
 	c := &command{opts: opts, flagset: fs, defaults: app.Request{
 		Mode:    1,
-		Refresh: 15 * time.Minute,
+		Refresh: 7 * 24 * time.Hour,
 		Timeout: 2 * time.Second,
 	}}
 	fs.BoolVar(&c.all, "all", false, "include hidden entries")
@@ -266,14 +266,19 @@ is not entered, the totals above it are lower bounds, and the footer counts it.
 Sizes are apparent bytes, the size the filesystem reports for each file. When
 it cannot reach the whole tree it also states the device's used bytes, the
 figure df prints, so the difference is declared. A terminal gets colour, a
-layout that adapts to its width between 40 and 150 columns, and a live frame of
-the outline while the scan runs. A pipe, a file, /dev/null, a non-empty
-NO_COLOR, or -json gets the agent document instead: the same facts as JSON, no
-frame, and no escape byte.
+layout that adapts to its width between 40 and 150 columns, a phase line that
+times each phase, and a live frame of the whole report while the run works. A
+pipe, a file, /dev/null, a non-empty NO_COLOR, or -json gets the agent document
+instead: the same facts as JSON, no frame, and no escape byte.
 
 The walk reads no file content. Line counts come from a second pass over the
-files the view can show, bounded by the deadline. A spent deadline prints a
-partial view and exits 0.
+files the view can show, bounded by the deadline. A third pass in the same
+deadline reads content for measured facts, drawn below the view and stated in
+the agent document: each file's kind, image dimensions, zip entries, words and
+markdown links, Go packages without a test, exact duplicates, and what is hot:
+the files recent commits changed most, from a read-only git log, or the newest
+files when git cannot say. A spent deadline or Ctrl-C prints a partial view
+that names its cause and exits 0; a second Ctrl-C quits at once.
 
 Flags:
   -a, --all              include hidden entries
@@ -283,7 +288,7 @@ Flags:
   -X, --exclude-from f   read exclude patterns from file f, one per line
       -json              print the agent document as JSON
   -m, --mode n           0, 1, 2 or 3: workers and read buffer; default 1
-  -r, --refresh d        record trust window; default 15m; 0 = no cache
+  -r, --refresh d        record trust window; default 168h (7 days); 0 = no cache
   -t, --timeout d        run deadline; default 2s; 0 = none
   -h, --help             print this help
   -v, --version          print the version

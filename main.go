@@ -20,6 +20,10 @@ import (
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	// The first interrupt ends ctx, and the run writes what it holds. Then the
+	// default handling returns, so a second interrupt ends the process at once
+	// (architecture/cli.md).
+	context.AfterFunc(ctx, stop)
 	os.Exit(cli.Run(ctx, os.Args, app.Options{
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,

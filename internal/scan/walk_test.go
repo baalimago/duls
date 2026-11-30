@@ -13,7 +13,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -77,29 +79,36 @@ func TestWalkNeverOpensAFile(t *testing.T) {
 	}
 }
 
+// TestDeadlineReturnsSnapshot proves a deadline that passes while the walk
+// is held returns the snapshot so far, with the unlisted subtrees as its
+// frontier. The walk runs in a synctest bubble: the sink holds the one worker
+// for 100 ms of fake time, the 20 ms deadline passes meanwhile, and the cut
+// lands at the same place on any host.
 func TestDeadlineReturnsSnapshot(t *testing.T) {
 	root := t.TempDir()
 	for _, name := range []string{"a", "b", "c"} {
 		file(t, root, name+"/one", 1)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	sink := &sleepSink{delay: 100 * time.Millisecond}
-	snap, err := scan.New().Walk(ctx, root, scan.WalkOptions{Workers: 1}, sink)
-	if err != nil {
-		t.Fatalf("walk after deadline: %v", err)
-	}
-	if snap.Stopped != scan.StopDeadline {
-		t.Fatalf("Stopped = %v, want StopDeadline", snap.Stopped)
-	}
-	if len(snap.Frontier) == 0 {
-		t.Fatal("no frontier identifies the unfinished subtrees")
-	}
-	for _, path := range snap.Frontier {
-		if path != "a" && path != "b" && path != "c" {
-			t.Fatalf("frontier holds %q, want one of the unlisted directories", path)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		sink := &sleepSink{delay: 100 * time.Millisecond}
+		snap, err := scan.New().Walk(ctx, root, scan.WalkOptions{Workers: 1}, sink)
+		if err != nil {
+			t.Fatalf("walk after deadline: %v", err)
 		}
-	}
+		if snap.Stopped != scan.StopDeadline {
+			t.Fatalf("Stopped = %v, want StopDeadline", snap.Stopped)
+		}
+		if len(snap.Frontier) == 0 {
+			t.Fatal("no frontier identifies the unfinished subtrees")
+		}
+		for _, path := range snap.Frontier {
+			if path != "a" && path != "b" && path != "c" {
+				t.Fatalf("frontier holds %q, want one of the unlisted directories", path)
+			}
+		}
+	})
 }
 
 // TestCutWalkKeepsTheFactsItProved proves a walk cut inside a subtree reports
@@ -111,14 +120,18 @@ func TestCutWalkKeepsTheFactsItProved(t *testing.T) {
 	file(t, root, "b/two", 7)
 	file(t, root, "b/three", 11)
 	file(t, root, "b/deep/four", 13)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	// The third observation is the listing of b, the last one the walk makes: the
-	// sink holds it there until the deadline has passed, so b/deep stays unlisted
-	// and b unfinished (architecture/scan.md). The delay is much longer than the
-	// deadline so a loaded host still cuts the walk at the same place.
-	sink := &nthSleepSink{at: 3, delay: 500 * time.Millisecond}
-	snap, err := scan.New().Walk(ctx, root, scan.WalkOptions{Workers: 1}, sink)
+	var snap scan.Snapshot
+	var err error
+	// The third observation is the listing of b, the last one the walk makes:
+	// the sink holds it there, in a synctest bubble's fake time, until the
+	// deadline has passed, so b/deep stays unlisted and b unfinished
+	// (architecture/scan.md), on any host.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		sink := &nthSleepSink{at: 3, delay: 500 * time.Millisecond}
+		snap, err = scan.New().Walk(ctx, root, scan.WalkOptions{Workers: 1}, sink)
+	})
 	if err != nil {
 		t.Fatalf("walk after deadline: %v", err)
 	}
@@ -235,16 +248,42 @@ func TestObservationOpensTheDirectoryItIsCounting(t *testing.T) {
 	}
 }
 
-func TestCancelReturnsError(t *testing.T) {
+// TestInterruptIsACut proves an interrupt ends the walk like a spent
+// deadline: the facts held, declared cut by an interrupt, and no error.
+func TestInterruptIsACut(t *testing.T) {
 	root := tree(t, 2, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	snap, err := scan.New().Walk(ctx, root, scan.WalkOptions{Workers: 2}, nil)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error = %v, want a wrapped context.Canceled", err)
+	if err != nil {
+		t.Fatalf("an interrupt is an error: %v", err)
 	}
-	if !reflect.DeepEqual(snap, scan.Snapshot{}) {
-		t.Fatalf("snapshot = %+v, want the zero snapshot", snap)
+	if snap.Stopped != scan.StopInterrupt || !slices.Contains(snap.Frontier, "") {
+		t.Fatalf("snapshot = %+v, want the root open and the interrupt named", snap)
+	}
+}
+
+func TestStopNamesItsCause(t *testing.T) {
+	live := context.Background()
+	spent, cancel := context.WithDeadline(live, time.Unix(0, 0))
+	defer cancel()
+	interrupted, interrupt := context.WithCancel(live)
+	interrupt()
+	for _, tt := range []struct {
+		ctx  context.Context
+		stop scan.Stop
+		name string
+	}{
+		{live, scan.StopNone, "none"},
+		{spent, scan.StopDeadline, "deadline"},
+		{interrupted, scan.StopInterrupt, "interrupt"},
+	} {
+		if got := scan.StopOf(tt.ctx); got != tt.stop || got.String() != tt.name {
+			t.Errorf("StopOf = %v (%s), want %v (%s)", got, got, tt.stop, tt.name)
+		}
+	}
+	if got := scan.Stop(9).String(); got != "stop" {
+		t.Errorf("Stop(9) = %q, want stop", got)
 	}
 }
 
@@ -311,47 +350,144 @@ func TestRootErrors(t *testing.T) {
 	}
 }
 
-// TestChildStatFailure proves one child the walk cannot inspect ends the walk:
-// the first failure cancels the remaining workers and no snapshot is returned
-// (Walk.7, Walk.10).
+// TestChildStatFailure proves a child the walk cannot stat for a reason other
+// than permission or a vanished path ends the walk: the first failure cancels
+// the remaining workers and no snapshot is returned (Walk.7, Walk.10). A tree
+// deeper than PATH_MAX gives ENAMETOOLONG.
 func TestChildStatFailure(t *testing.T) {
-	root := tree(t, 60, 1)
-	if err := os.Chmod(root, 0o444); err != nil {
+	root := t.TempDir()
+	dir, err := os.OpenRoot(root)
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
+	name := strings.Repeat("n", 250)
+	for range 20 {
+		if err := dir.Mkdir(name, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		next, err := dir.OpenRoot(name)
+		_ = dir.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir = next
+	}
+	_ = dir.Close()
 	snap, err := scan.New().Walk(context.Background(), root, scan.WalkOptions{Workers: 4}, nil)
-	if err == nil || !strings.Contains(err.Error(), root) || !errors.Is(err, fs.ErrPermission) {
-		t.Fatalf("error = %v, want a permission error naming a child of %s", err, root)
+	if err == nil || !strings.Contains(err.Error(), root) || errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("error = %v, want a stat failure naming a path below %s", err, root)
 	}
 	if !reflect.DeepEqual(snap, scan.Snapshot{}) {
 		t.Fatalf("snapshot = %+v, want none", snap)
 	}
 }
 
+// TestIOErrorBelowTheRootIsSkippedAndCounted proves an EIO below the root, as
+// a failing disk returns, never ends the walk: the file or directory is
+// skipped, IOErrors counts it, and its directory stays in Frontier, so every
+// total above it is a lower bound. The same error at the root is a failure.
+func TestIOErrorBelowTheRootIsSkippedAndCounted(t *testing.T) {
+	root := t.TempDir()
+	file(t, root, "a/ok.txt", 3)
+	file(t, root, "a/bad.txt", 5)
+	file(t, root, "b/sub/x.txt", 7)
+	file(t, root, "c/y.txt", 1)
+	failing := func(bad ...string) func(string) (fs.FileInfo, error) {
+		return func(p string) (fs.FileInfo, error) {
+			for _, b := range bad {
+				if p == filepath.Join(root, b) {
+					return nil, &fs.PathError{Op: "lstat", Path: p, Err: syscall.EIO}
+				}
+			}
+			return os.Lstat(p)
+		}
+	}
+	snap, err := scan.New().Walk(context.Background(), root, scan.WalkOptions{Workers: 4, Lstat: failing("a/bad.txt", "b")}, nil)
+	if err != nil {
+		t.Fatalf("Walk: %v, want the I/O errors skipped", err)
+	}
+	if snap.IOErrors != 2 || snap.Files != 2 || snap.Bytes != 4 || !reflect.DeepEqual(snap.Frontier, []string{"a", "b"}) {
+		t.Fatalf("snapshot = %d I/O errors, %d files, %d bytes, frontier %q; want 2, 2, 4 and [a b]", snap.IOErrors, snap.Files, snap.Bytes, snap.Frontier)
+	}
+	snap, err = scan.New().Walk(context.Background(), root, scan.WalkOptions{Workers: 4, Lstat: failing("")}, nil)
+	if err == nil || !errors.Is(err, syscall.EIO) || !reflect.DeepEqual(snap, scan.Snapshot{}) {
+		t.Fatalf("Walk = %v, %+v; want the root's I/O error and no snapshot", err, snap)
+	}
+}
+
+// TestChildRefusedForStatIsDeclared proves a directory the walk cannot even
+// stat, because its parent is not searchable, is refused, not a failure: it
+// stays open and is counted, and the walk returns what it proved (Walk.7).
+func TestChildRefusedForStatIsDeclared(t *testing.T) {
+	root := tree(t, 60, 1)
+	if err := os.Chmod(root, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
+	snap, err := scan.New().Walk(context.Background(), root, scan.WalkOptions{Workers: 4}, nil)
+	if err != nil {
+		t.Fatalf("Walk: %v, want the refused children declared", err)
+	}
+	if snap.UnreadableDirs != 60 || len(snap.Frontier) != 60 || snap.Files != 0 {
+		t.Fatalf("snapshot = %d refused, frontier %d, %d files; want 60, 60 and 0", snap.UnreadableDirs, len(snap.Frontier), snap.Files)
+	}
+}
+
+// TestWalkJoinsWorkers proves every worker has exited when the walk returns:
+// finished, cut by a deadline mid-walk, interrupted mid-walk, and with a
+// refused directory. Each walk runs in its own synctest bubble, which fails a
+// walk that leaves a goroutine behind. A cut lands mid-walk through the
+// Lstat seam: one directory's stat sleeps an hour of fake time, so the other
+// workers finish their band, the 1 ms deadline or interrupt fires, and its
+// cancellation has reached the walk's own context before the stat returns.
+// Waiting on the context's Done would not do: a context closes its Done
+// before it cancels its children.
 func TestWalkJoinsWorkers(t *testing.T) {
-	baseline := runtime.NumGoroutine()
 	success := tree(t, 3, 3)
-	if _, err := scan.New().Walk(context.Background(), success, scan.WalkOptions{Workers: 4}, nil); err != nil {
-		t.Fatal(err)
-	}
-	waitForGoroutines(t, baseline)
+	synctest.Test(t, func(t *testing.T) {
+		if _, err := scan.New().Walk(t.Context(), success, scan.WalkOptions{Workers: 4}, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
 
-	big := tree(t, 40, 5)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancel()
-	if _, err := scan.New().Walk(ctx, big, scan.WalkOptions{Workers: 4}, nil); err != nil {
-		t.Fatal(err)
+	// Two levels: the cut lands while the first band is held, so the second,
+	// every dNN/in, stays unlisted. The walk stats its resolved root, so the
+	// held directory is matched by its name.
+	big := t.TempDir()
+	for i := range 40 {
+		for j := range 5 {
+			file(t, big, fmt.Sprintf("d%02d/in/f%02d", i, j), 1+i+j)
+		}
 	}
-	waitForGoroutines(t, baseline)
-
-	ctx, cancel = context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(time.Millisecond)
-		cancel()
-	}()
-	_, _ = scan.New().Walk(ctx, big, scan.WalkOptions{Workers: 4}, nil)
-	waitForGoroutines(t, baseline)
+	cut := func(path string) (fs.FileInfo, error) {
+		if filepath.Base(path) == "d07" {
+			time.Sleep(time.Hour)
+		}
+		return os.Lstat(path)
+	}
+	for _, tt := range []struct {
+		name string
+		stop scan.Stop
+		ctx  func(context.Context) (context.Context, context.CancelFunc)
+	}{
+		{"deadline", scan.StopDeadline, func(parent context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(parent, time.Millisecond)
+		}},
+		{"interrupt", scan.StopInterrupt, func(parent context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(parent)
+			time.AfterFunc(time.Millisecond, cancel)
+			return ctx, cancel
+		}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := tt.ctx(t.Context())
+			defer cancel()
+			snap, err := scan.New().Walk(ctx, big, scan.WalkOptions{Workers: 4, Lstat: cut}, nil)
+			if err != nil || snap.Stopped != tt.stop || !slices.Contains(snap.Frontier, "d07/in") || snap.Files != 0 {
+				t.Fatalf("%s: snapshot = %v %v %d files, %v; want the walk cut by %v before the second level", tt.name, snap.Stopped, snap.Frontier, snap.Files, err, tt.stop)
+			}
+		})
+	}
 
 	broken := t.TempDir()
 	locked := filepath.Join(broken, "locked")
@@ -362,8 +498,9 @@ func TestWalkJoinsWorkers(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
-	_, _ = scan.New().Walk(context.Background(), broken, scan.WalkOptions{Workers: 4}, nil)
-	waitForGoroutines(t, baseline)
+	synctest.Test(t, func(t *testing.T) {
+		_, _ = scan.New().Walk(t.Context(), broken, scan.WalkOptions{Workers: 4}, nil)
+	})
 }
 
 func TestKidsAreBounded(t *testing.T) {
@@ -534,18 +671,6 @@ func file(t *testing.T, root, rel string, size int) string {
 		t.Fatal(err)
 	}
 	return path
-}
-
-func waitForGoroutines(t *testing.T, baseline int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if runtime.NumGoroutine() <= baseline {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("goroutines = %d, want at most the baseline %d", runtime.NumGoroutine(), baseline)
 }
 
 type recordingSink struct {

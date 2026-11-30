@@ -130,6 +130,9 @@ never zero. An exact `totals.linesExact` makes every `lines` exact too.
 - A role can be wrong for a file whose meaning only its content shows: an
   extensionless script, a Rust unit test inside a source file, or a generated
   file without a generated name. duls does not read content to decide a role.
+- Phase 3's kind is a separate axis read from content; it calls `Of` only to
+  split text into `code` (source, test, generated, vendored) and `text`
+  ([inspect.md](./inspect.md)).
 
 ## Related
 

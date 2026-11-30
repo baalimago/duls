@@ -10,7 +10,7 @@ stderr, or changing an exit code.
 
 | File | Purpose |
 |------|---------|
-| `main.go` | `os.Exit(cli.Run(...))` over `os.Args`, `os.Stdout` and `os.Stderr`. |
+| `main.go` | `signal.NotifyContext` on `os.Interrupt`, `context.AfterFunc(ctx, stop)`, and `os.Exit(cli.Run(...))` over `os.Args`, `os.Stdout` and `os.Stderr`. |
 | `internal/cli/cli.go` | `Run`, `withProcessEnv`, the `command` interface, `router.run`, `router.help`, `router.fail`. |
 | `cmd/duls/duls.go` | `Command`, `Parse`, `parseCommandLine`, `parseFlagsAndPositionals`, `validate`, `excludeFlag`, `compileExcludes`, `readExcludeFile`, `Request`, `Run`, `helpText`. |
 | `internal/scan/exclude.go` | `NewExclude`, `Exclude`, `PatternError`: the one compiler and validator of exclude patterns. |
@@ -50,7 +50,7 @@ duls [flags] [path]
 | `-X`, `--exclude-from f` | none | read exclude patterns from file `f`, one per line; repeatable |
 | `-json` | off | print the agent document as JSON, whatever the stream |
 | `-m`, `--mode` | `1` | 0, 1, 2 or 3: workers and read buffer |
-| `-r`, `--refresh` | `15m` | record trust window; `0` = no read and no write |
+| `-r`, `--refresh` | `168h` | record trust window, 7 days: the witness proves a file unchanged, the window only bounds how long; `0` = no read and no write |
 | `-t`, `--timeout` | `2s` | the run's deadline; `0` = none |
 | `-h`, `--help` | - | print the help text on stdout, exit 0 |
 | `-v`, `--version` | - | print `duls <version>`, exit 0 |
@@ -126,19 +126,32 @@ a colour terminal gets the visual view. The form never changes the exit code.
 agent document) and `COLORTERM` (`truecolor` or `24bit` selects the 24-bit
 palette of the visual form). `XDG_CACHE_HOME` selects the store root, with
 `$HOME/.cache` as the fallback; with neither set, or with an unusable path,
-the run has no store and still succeeds. `Options.Env` is the process
-environment in the released binary; tests inject their own.
+the run has no store and still succeeds. A relative `XDG_CACHE_HOME` is
+ignored as unset, as the XDG base directory spec says: it would otherwise name
+a directory of the scanned tree. `Options.Env` is the process environment in
+the released binary; tests inject their own.
 
 **Exit codes.** 0 for a printed view, including a declared partial view, and
 for help and version. 1 for a flag error, more than one path, a missing or
-non-directory path, a scan failure, a cancelled context, and a write failure.
-duls installs no signal handler: a signal ends the process with the shell's
-usual status.
+non-directory path, a scan failure, and a write failure.
+
+**Interrupts.** `main.go` turns the first SIGINT (Ctrl-C) into the end of the
+run's context. That is a cut like a spent deadline: the phase that runs stops,
+the frame is erased, and the view or the document states what is held, with
+`partial: <phase> interrupt` in the footer and `"cause":"interrupt"` in the
+accounting, exit 0 and no error line. One code path serves both causes
+(`scan.StopOf`). After the first interrupt `main.go` restores the default
+handling (`context.AfterFunc(ctx, stop)`), so a second SIGINT kills the
+process at once with the shell's usual status: no view, no erase. SIGTERM and
+every other signal are not handled and end the process the same way.
 
 ## Gotchas
 
 - The flag set writes to `io.Discard`; the router formats diagnostics, not the
   flag package.
+- An interrupt that arrives before `main.go` installs its handler, or after
+  the answer is written, changes nothing duls reports: the first kills the
+  process, the second finds the run done.
 - `flag.ErrHelp` is the help signal, not a failure. Both `Parse` and the
   router check it, and both print the help text and return 0.
 - `Parse` adds the `run 'duls -h' for its flags` hint to a flag-package

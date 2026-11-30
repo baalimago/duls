@@ -37,8 +37,12 @@ type document struct {
 		Used  int64 `json:"used"`
 		Avail int64 `json:"avail"`
 	} `json:"filesystem"`
+	// Inspect is phase 3's facts; nil is a document without the key.
+	Inspect    *inspectDoc `json:"inspect"`
 	Accounting struct {
-		Stopped    string `json:"stopped"`
+		Stopped string `json:"stopped"`
+		// Cause is "deadline" or "interrupt" when a phase stopped.
+		Cause      string `json:"cause"`
 		Limit      string `json:"limit"`
 		Measured   int    `json:"measured"`
 		NotScanned int    `json:"notScanned"`
@@ -52,6 +56,9 @@ type document struct {
 		Excluded int      `json:"excluded"`
 		Exclude  []string `json:"exclude"`
 		Reused   int      `json:"reused"`
+		// Inspected and NotInspected are nil when phase 3 never started.
+		Inspected    *int `json:"inspected"`
+		NotInspected *int `json:"notInspected"`
 	} `json:"accounting"`
 }
 

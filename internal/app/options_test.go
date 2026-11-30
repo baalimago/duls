@@ -75,6 +75,8 @@ func TestCacheDirFollowsTheXDGSpec(t *testing.T) {
 		{"XDG set", []string{"XDG_CACHE_HOME=/x"}, "/x/duls/v1"},
 		{"XDG unset falls back to HOME", []string{"HOME=/h"}, "/h/.cache/duls/v1"},
 		{"XDG empty falls back to HOME", []string{"XDG_CACHE_HOME=", "HOME=/h"}, "/h/.cache/duls/v1"},
+		{"a relative XDG is ignored", []string{"XDG_CACHE_HOME=cache", "HOME=/h"}, "/h/.cache/duls/v1"},
+		{"a relative XDG and no HOME is none", []string{"XDG_CACHE_HOME=c"}, ""},
 		{"neither set", nil, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

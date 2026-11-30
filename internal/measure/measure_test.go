@@ -3,17 +3,18 @@ package measure_test
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/baalimago/duls/internal/measure"
@@ -190,37 +191,141 @@ func TestReadErrorFails(t *testing.T) {
 	}
 }
 
+// TestDeadlineAndCancel proves a deadline spent between two directories cuts
+// the count there: the facts of the directory that finished are kept whole, the
+// next directory is never opened, and the cut names the deadline; a context
+// already cancelled measures nothing and names the interrupt (Count.8). The
+// deadline is spent at a chosen point, when the count reports the root done,
+// TestIOErrorIsUnknownAndCounted proves an EIO at open, as a failing disk
+// returns, does not fail the count: the file is skipped as Unknown, counted in
+// IOErrors apart from the permission refusals, and the other files are still
+// measured (Count.7).
+func TestIOErrorIsUnknownAndCounted(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "a", 10)
+	write(t, root, "b", 10)
+	plan := planFor(t, root)
+	open := func(p string) (*os.File, error) {
+		if filepath.Base(p) == "a" {
+			return nil, &fs.PathError{Op: "open", Path: p, Err: syscall.EIO}
+		}
+		return scan.OpenRegular(p)
+	}
+	result, err := measure.New().Count(context.Background(), plan, measure.Options{Workers: 2, Open: open})
+	if err != nil {
+		t.Fatalf("an I/O error is an error: %v", err)
+	}
+	if result.Measured != 1 || result.Unknown != 1 || result.IOErrors != 1 || result.Unreadable != 0 {
+		t.Fatalf("result = %+v, want b measured and a an unknown I/O error", result)
+	}
+}
+
+// not by a wall clock a loaded machine can outrun.
 func TestDeadlineAndCancel(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "one", 3)
 	write(t, root, "two", 3)
-	write(t, root, "big/huge", 0)
-	if err := os.Truncate(filepath.Join(root, "big", "huge"), 4<<30); err != nil {
-		t.Fatal(err)
-	}
+	write(t, root, "sub/three", 3)
 	plan := planFor(t, root)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
-	defer cancel()
-	result, err := measure.New().Count(ctx, plan, measure.Options{Workers: 1})
+	deadline := newTrigger(context.DeadlineExceeded)
+	log := &openLog{}
+	spend := spendAfterDirs{n: 1, ctx: deadline}
+	result, err := measure.New().Count(deadline, plan, measure.Options{Workers: 1, Open: log.open, Sink: spend})
 	if err != nil {
 		t.Fatalf("deadline is an error: %v", err)
 	}
-	if result.Stopped != scan.StopDeadline {
-		t.Fatalf("Stopped = %v, want StopDeadline", result.Stopped)
+	if result.Stopped != scan.StopDeadline || result.Measured != 2 {
+		t.Fatalf("result = %+v, want the root's two files kept and the deadline named", result)
 	}
-	if result.Measured < 2 {
-		t.Fatalf("measured = %d, want the whole root facts kept", result.Measured)
+	if seen := log.seen(); len(seen) != 2 || slices.ContainsFunc(seen, func(p string) bool { return strings.Contains(p, "three") }) {
+		t.Fatalf("opened %v, want the root's files alone", seen)
 	}
 
-	ctx, cancel = context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	result, err = measure.New().Count(ctx, plan, measure.Options{Workers: 1})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error = %v, want a wrapped context.Canceled", err)
+	if err != nil {
+		t.Fatalf("an interrupt is an error: %v", err)
 	}
-	if !reflect.DeepEqual(result, measure.Result{}) {
-		t.Fatalf("result = %+v, want none", result)
+	if result.Stopped != scan.StopInterrupt || result.Measured != 0 {
+		t.Fatalf("result = %+v, want nothing measured and the interrupt named", result)
+	}
+}
+
+// trigger is a context a test ends at a chosen point with a chosen cause. It
+// implements AfterFunc, so a context derived from it ends in the same call as
+// fire, never later on a goroutine the scheduler may delay.
+type trigger struct {
+	context.Context
+	cause error
+	mu    sync.Mutex
+	done  chan struct{}
+	fired bool
+	after map[int]func()
+	next  int
+}
+
+func newTrigger(cause error) *trigger {
+	return &trigger{Context: context.Background(), cause: cause, done: make(chan struct{}), after: map[int]func(){}}
+}
+
+func (c *trigger) Done() <-chan struct{} { return c.done }
+
+func (c *trigger) Err() error {
+	select {
+	case <-c.done:
+		return c.cause
+	default:
+		return nil
+	}
+}
+
+func (c *trigger) AfterFunc(f func()) func() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fired {
+		go f()
+		return func() bool { return false }
+	}
+	id := c.next
+	c.next++
+	c.after[id] = f
+	return func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		_, pending := c.after[id]
+		delete(c.after, id)
+		return pending
+	}
+}
+
+func (c *trigger) fire() {
+	c.mu.Lock()
+	if c.fired {
+		c.mu.Unlock()
+		return
+	}
+	c.fired = true
+	close(c.done)
+	after := c.after
+	c.after = map[int]func(){}
+	c.mu.Unlock()
+	for _, f := range after {
+		f()
+	}
+}
+
+// spendAfterDirs spends the deadline once the count reports n directories
+// done.
+type spendAfterDirs struct {
+	n   int64
+	ctx *trigger
+}
+
+func (s spendAfterDirs) Publish(p scan.Progress) {
+	if p.Dirs >= s.n {
+		s.ctx.fire()
 	}
 }
 
@@ -313,37 +418,60 @@ func TestNamedCells(t *testing.T) {
 	}
 }
 
+// TestCountJoinsWorkers proves every worker has exited when the count
+// returns: finished, cut by a deadline mid-read, and interrupted mid-read.
+// Each count runs in its own synctest bubble, which fails a count that leaves
+// a goroutine behind. The cut lands mid-read through the Open seam: the 2 GiB
+// file opens after an hour of fake time, by which the deadline or interrupt
+// has fired and its cancellation has reached the count's own context, so the
+// count stops at its first chunk.
 func TestCountJoinsWorkers(t *testing.T) {
-	baseline := runtime.NumGoroutine()
 	root := t.TempDir()
 	write(t, root, "a", 3)
 	write(t, root, "b", 3)
 	plan := planFor(t, root)
-	if _, err := measure.New().Count(context.Background(), plan, measure.Options{Workers: 4}); err != nil {
-		t.Fatal(err)
-	}
-	waitForGoroutines(t, baseline)
+	synctest.Test(t, func(t *testing.T) {
+		if _, err := measure.New().Count(t.Context(), plan, measure.Options{Workers: 4}); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	big := t.TempDir()
+	write(t, big, "small", 3)
 	write(t, big, "big/huge", 0)
 	if err := os.Truncate(filepath.Join(big, "big", "huge"), 2<<30); err != nil {
 		t.Fatal(err)
 	}
 	bigPlan := planFor(t, big)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
-	defer cancel()
-	if _, err := measure.New().Count(ctx, bigPlan, measure.Options{Workers: 4}); err != nil {
-		t.Fatal(err)
+	for _, tt := range []struct {
+		name string
+		stop scan.Stop
+		ctx  func(context.Context) (context.Context, context.CancelFunc)
+	}{
+		{"deadline", scan.StopDeadline, func(parent context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(parent, 2*time.Millisecond)
+		}},
+		{"interrupt", scan.StopInterrupt, func(parent context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(parent)
+			time.AfterFunc(time.Millisecond, cancel)
+			return ctx, cancel
+		}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := tt.ctx(t.Context())
+			defer cancel()
+			open := func(path string) (*os.File, error) {
+				if filepath.Base(path) == "huge" {
+					time.Sleep(time.Hour)
+				}
+				return scan.OpenRegular(path)
+			}
+			result, err := measure.New().Count(ctx, bigPlan, measure.Options{Workers: 4, Open: open})
+			if err != nil || result.Stopped != tt.stop || result.Measured != 1 {
+				t.Fatalf("%s: Count = %+v, %v; want the huge file cut mid-read by %v and the small one kept", tt.name, result, err, tt.stop)
+			}
+		})
 	}
-	waitForGoroutines(t, baseline)
-
-	ctx, cancel = context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(time.Millisecond)
-		cancel()
-	}()
-	_, _ = measure.New().Count(ctx, bigPlan, measure.Options{Workers: 4})
-	waitForGoroutines(t, baseline)
 }
 
 func TestLinesAtChunkEdges(t *testing.T) {
@@ -377,7 +505,7 @@ func TestLinesAtChunkEdges(t *testing.T) {
 	}
 }
 
-func TestCancelOutranksDeadlineAndFirstErrorWins(t *testing.T) {
+func TestInterruptBeforeTheDeadlineAndFirstErrorWins(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "a", 3)
 	write(t, root, "b", 3)
@@ -385,20 +513,17 @@ func TestCancelOutranksDeadlineAndFirstErrorWins(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	cancel()
 	result, err := measure.New().Count(ctx, plan, measure.Options{Workers: 2})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error = %v, want a wrapped context.Canceled", err)
-	}
-	if !reflect.DeepEqual(result, measure.Result{}) {
-		t.Fatalf("result = %+v, want none", result)
+	if err != nil || result.Stopped != scan.StopInterrupt {
+		t.Fatalf("Count = %+v, %v; want the interrupt named, not the unspent deadline", result, err)
 	}
 
-	baseline := runtime.NumGoroutine()
 	open := func(string) (*os.File, error) { return nil, fmt.Errorf("boom: %w", fs.ErrInvalid) }
-	_, err = measure.New().Count(context.Background(), plan, measure.Options{Workers: 2, Open: open})
-	if err == nil {
-		t.Fatal("a worker failure is not an error")
-	}
-	waitForGoroutines(t, baseline)
+	// The bubble fails a count that leaves a worker behind after a failure.
+	synctest.Test(t, func(t *testing.T) {
+		if _, err := measure.New().Count(t.Context(), plan, measure.Options{Workers: 2, Open: open}); err == nil {
+			t.Fatal("a worker failure is not an error")
+		}
+	})
 }
 
 func TestCachedFactSkipsOpen(t *testing.T) {
@@ -570,18 +695,6 @@ func planFor(t *testing.T, root string) measure.Plan {
 	return measure.Plan{Root: snap.Root, Dirs: snap.Dirs}
 }
 
-func waitForGoroutines(t *testing.T, baseline int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if runtime.NumGoroutine() <= baseline {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("goroutines = %d, want at most the baseline %d", runtime.NumGoroutine(), baseline)
-}
-
 type openLog struct {
 	mu    sync.Mutex
 	paths []string
@@ -630,14 +743,25 @@ func newStore() *store {
 	return &store{facts: map[string]int64{}}
 }
 
-func (s *store) FileLines(path string, w scan.Witness) (int64, bool) {
+func (s *store) LinesIn(dir string) measure.HeldLines {
+	return heldDir{s: s, dir: dir}
+}
+
+// heldDir answers for one directory from the fake store's facts.
+type heldDir struct {
+	s   *store
+	dir string
+}
+
+func (h heldDir) Lines(name string, w scan.Witness) (int64, bool) {
+	path := filepath.Join(h.dir, name)
 	info, err := os.Lstat(path)
 	if err != nil || scan.WitnessOf(info) != w {
 		return 0, false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	lines, ok := s.facts[path]
+	h.s.mu.Lock()
+	defer h.s.mu.Unlock()
+	lines, ok := h.s.facts[path]
 	return lines, ok
 }
 
@@ -698,5 +822,89 @@ func TestExcludedFileIsNeverDispatched(t *testing.T) {
 	}
 	if result.Measured != 1 || result.Skipped != 0 || result.Unknown != 0 {
 		t.Fatalf("result = %+v, want one measured file and nothing skipped", result)
+	}
+}
+
+// TestSwappedFileIsMissedAndNeverWaitedOn proves a file swapped for a FIFO or a
+// symlink, or removed, between the count's listing and its open is unknown at
+// once: scan.OpenRegular never blocks in open(2) and never follows the link.
+func TestSwappedFileIsMissedAndNeverWaitedOn(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "fifo.txt", 4)
+	write(t, root, "link.txt", 5)
+	write(t, root, "gone.txt", 6)
+	kept := write(t, root, "kept.txt", 7)
+	plan := planFor(t, root)
+	open := func(p string) (*os.File, error) {
+		var err error
+		switch filepath.Base(p) {
+		case "fifo.txt":
+			if err = os.Remove(p); err == nil {
+				err = syscall.Mkfifo(p, 0o644)
+			}
+		case "link.txt":
+			if err = os.Remove(p); err == nil {
+				err = os.Symlink(kept, p)
+			}
+		case "gone.txt":
+			err = os.Remove(p)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return scan.OpenRegular(p)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, err := measure.New().Count(ctx, plan, measure.Options{Workers: 2, Open: open})
+	if err != nil {
+		t.Fatalf("a swapped file is an error: %v", err)
+	}
+	if result.Measured != 1 || result.Unknown != 3 || result.Unreadable != 0 || result.Stopped != scan.StopNone {
+		t.Fatalf("result = %+v, want kept.txt measured and the three others unknown", result)
+	}
+}
+
+// TestDirectoryChangedSinceTheWalkIsAFact proves the count lists only what
+// the walk listed: a directory removed, swapped for a file or a FIFO, refused,
+// or whose entries changed since the walk is skipped, its walk-counted files
+// are Unknown, and the run goes on without an error: Measured and Unknown
+// still sum to the walk's ten files.
+func TestDirectoryChangedSinceTheWalkIsAFact(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{"keep/a", "gone/a", "gone/b", "file/a", "fifo/a", "refused/a", "refused/b", "refused/c", "grown/a", "nested/x/a"} {
+		write(t, root, rel, 3)
+	}
+	plan := planFor(t, root)
+	for _, gone := range []string{"gone", "file", "fifo", "nested"} {
+		if err := os.RemoveAll(filepath.Join(root, gone)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "file"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(root, "fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(root, "refused"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "refused"), 0o755) })
+	write(t, root, "grown/b", 3)
+	old := time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, changed := range []string{"grown", "."} {
+		if err := os.Chtimes(filepath.Join(root, changed), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, err := measure.New().Count(ctx, plan, measure.Options{Workers: 2})
+	if err != nil {
+		t.Fatalf("a directory changed since the walk is an error: %v", err)
+	}
+	if result.Measured != 1 || result.Unknown != 9 || result.ChangedDirs != 8 || result.Stopped != scan.StopNone {
+		t.Fatalf("result = %+v, want keep/a measured, 9 unknown in 8 skipped directories (the root's entries changed too)", result)
 	}
 }

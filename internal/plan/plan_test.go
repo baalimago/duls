@@ -469,3 +469,46 @@ func TestExclusionsKeepTheTotalsExact(t *testing.T) {
 		t.Fatalf("totals = %+v, want exact totals and no device usage", totals)
 	}
 }
+
+// TestRootFilesBeyondTheKidsFold proves the root's own files the walk kept no
+// name for, beyond its six largest children, are not lost: they fold, counted
+// in More, so the top-level rows (a file row counting one file) sum to the
+// totals; and the fold is a lower bound while the root itself is open.
+func TestRootFilesBeyondTheKidsFold(t *testing.T) {
+	t.Parallel()
+	dirs := []scan.Dir{
+		{Path: "", Files: 12, Bytes: 1000, Kids: []scan.Child{
+			{Name: "a", Dir: true, Files: 2, Bytes: 300, Lines: -1},
+			{Name: "f1", Bytes: 120, Lines: -1},
+			{Name: "f2", Bytes: 110, Lines: -1},
+			{Name: "b", Dir: true, Files: 1, Bytes: 100, Lines: -1},
+			{Name: "f3", Bytes: 90, Lines: -1},
+			{Name: "f4", Bytes: 80, Lines: -1},
+		}},
+		{Path: "a", Files: 2, Bytes: 300},
+		{Path: "b", Files: 1, Bytes: 100},
+	}
+	view := plan.New().Plan(scan.Snapshot{Dirs: dirs, Files: 12, Bytes: 1000}, plan.Measured{})
+	files, bytes := 0, int64(0)
+	for _, e := range view.Entries {
+		if e.Depth > 0 {
+			continue
+		}
+		files += e.Files
+		if e.Kind == plan.File {
+			files++
+		}
+		bytes += e.Bytes
+	}
+	last := view.Entries[len(view.Entries)-1]
+	if last.Kind != plan.Folded || last.More != 5 || len(last.Folded) != 0 || last.Files != 5 || last.Bytes != 200 || !last.Exact {
+		t.Fatalf("last row = %+v, want the 5 unnamed root files and their 200 bytes folded", last)
+	}
+	if files != 12 || bytes != 1000 || len(view.Entries) != 7 {
+		t.Fatalf("rows sum to %d files and %d bytes in %d rows, want 12 and 1000 in 7", files, bytes, len(view.Entries))
+	}
+	open := plan.New().Plan(scan.Snapshot{Dirs: dirs, Files: 12, Bytes: 1000, Frontier: []string{""}}, plan.Measured{})
+	if last := open.Entries[len(open.Entries)-1]; last.Exact {
+		t.Fatalf("an open root's unnamed files = %+v, want a lower bound", last)
+	}
+}

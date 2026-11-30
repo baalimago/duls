@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/baalimago/duls/internal/frame"
-	"github.com/baalimago/duls/internal/scan"
 )
 
 var epoch = time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
@@ -23,15 +24,21 @@ func (c *clock) now() time.Time { return c.at }
 
 func (c *clock) advance(d time.Duration) { c.at = c.at.Add(d) }
 
-func static(lines ...string) func(scan.Progress) []string {
-	return func(scan.Progress) []string { return lines }
+func static(lines ...string) func(int, int) []string {
+	return func(int, int) []string { return lines }
 }
 
-func obs(files, bytes, lines, dirs int64) scan.Progress {
-	return scan.Progress{Phase: scan.PhaseWalk, Files: files, Bytes: bytes, Lines: lines, Dirs: dirs}
+// steps returns each block in turn, then the last one again.
+func steps(blocks ...[]string) func(int, int) []string {
+	i := 0
+	return func(int, int) []string {
+		block := blocks[min(i, len(blocks)-1)]
+		i++
+		return block
+	}
 }
 
-func open(out *bytes.Buffer, c *clock, lines func(scan.Progress) []string, trigger, interval time.Duration) frame.Rasterizer {
+func open(out io.Writer, c *clock, lines func(int, int) []string, trigger, interval time.Duration) frame.Rasterizer {
 	return frame.New(frame.Options{
 		Out:      out,
 		Enabled:  true,
@@ -45,17 +52,15 @@ func open(out *bytes.Buffer, c *clock, lines func(scan.Progress) []string, trigg
 func TestDisabledWritesNothing(t *testing.T) {
 	var out bytes.Buffer
 	c := newClock()
-	r := frame.New(frame.Options{Out: &out, Trigger: 0, Interval: 0, Now: c.now, Lines: static("one", "two")})
-	for i := range 100 {
+	r := frame.New(frame.Options{Out: &out, Tick: time.Millisecond, Now: c.now, Lines: static("one", "two")})
+	r.Start()
+	for range 100 {
 		c.advance(10 * time.Millisecond)
-		r.Publish(obs(int64(i), int64(i)*10, 0, int64(i)))
-	}
-	if out.Len() != 0 {
-		t.Fatalf("Publish.1: a disabled frame wrote %q", out.String())
+		r.Request()
 	}
 	r.Erase()
 	if out.Len() != 0 {
-		t.Fatalf("Publish.1: a disabled Erase wrote %q", out.String())
+		t.Fatalf("Publish.1: a disabled frame wrote %q", out.String())
 	}
 }
 
@@ -64,12 +69,12 @@ func TestTriggerDelaysFirstFrame(t *testing.T) {
 	c := newClock()
 	r := open(&out, c, static("one"), 400*time.Millisecond, 100*time.Millisecond)
 	c.advance(399 * time.Millisecond)
-	r.Publish(obs(1, 10, 0, 1))
+	r.Request()
 	if out.Len() != 0 {
 		t.Fatalf("Publish.2: a frame appeared before the trigger: %q", out.String())
 	}
 	c.advance(time.Millisecond)
-	r.Publish(obs(2, 20, 0, 2))
+	r.Request()
 	if out.Len() == 0 {
 		t.Fatal("Publish.2: no frame at the trigger")
 	}
@@ -78,26 +83,28 @@ func TestTriggerDelaysFirstFrame(t *testing.T) {
 func TestIntervalThrottles(t *testing.T) {
 	var out bytes.Buffer
 	c := newClock()
-	lines := func(p scan.Progress) []string {
-		return []string{fmt.Sprintf("files %d", p.Files), fmt.Sprintf("dirs %d", p.Dirs)}
+	n := 0
+	lines := func(int, int) []string {
+		n++
+		return []string{fmt.Sprintf("frame %d", n)}
 	}
 	r := open(&out, c, lines, 0, 100*time.Millisecond)
-	r.Publish(obs(1, 10, 0, 1))
+	r.Request()
 	first := out.Len()
 	if first == 0 {
-		t.Fatal("Publish.3: the first observation drew nothing")
+		t.Fatal("Publish.3: the first request drew nothing")
 	}
-	for i := range int64(5) {
+	for range 5 {
 		c.advance(10 * time.Millisecond)
-		r.Publish(obs(2+i, 20, 0, 1))
+		r.Request()
 	}
 	if out.Len() != first {
 		t.Fatalf("Publish.3: a second frame landed inside the interval: %q", out.String()[first:])
 	}
 	c.advance(50 * time.Millisecond)
-	r.Publish(obs(9, 90, 0, 1))
+	r.Request()
 	if out.Len() == first {
-		t.Fatal("Publish.3: no frame after the interval, want one without a new directory")
+		t.Fatal("Publish.3: no frame after the interval")
 	}
 }
 
@@ -133,25 +140,27 @@ func TestFrameCostStretchesTheInterval(t *testing.T) {
 			if tt.inWrite {
 				w = &slowWriter{out: &out, at: c, cost: tt.cost}
 			}
-			lines := func(p scan.Progress) []string {
+			n := 0
+			lines := func(int, int) []string {
 				if !tt.inWrite {
 					c.advance(tt.cost)
 				}
-				return []string{fmt.Sprintf("files %d", p.Files)}
+				n++
+				return []string{fmt.Sprintf("frame %d", n)}
 			}
 			r := frame.New(frame.Options{Out: w, Enabled: true, Now: c.now, Lines: lines, Interval: 16 * time.Millisecond})
-			r.Publish(obs(1, 10, 0, 1))
+			r.Request()
 			first := out.Len()
 			if first == 0 {
-				t.Fatal("Publish.3: the first observation drew nothing")
+				t.Fatal("Publish.3: the first request drew nothing")
 			}
 			c.advance(5*tt.cost - 2*time.Millisecond)
-			r.Publish(obs(2, 20, 0, 1))
+			r.Request()
 			if out.Len() != first {
 				t.Fatalf("Publish.3: a frame landed inside five times the last frame's cost: %q", out.String()[first:])
 			}
 			c.advance(3 * time.Millisecond)
-			r.Publish(obs(3, 30, 0, 1))
+			r.Request()
 			if out.Len() == first {
 				t.Fatal("Publish.3: no frame after five times the last frame's cost")
 			}
@@ -159,103 +168,222 @@ func TestFrameCostStretchesTheInterval(t *testing.T) {
 	}
 }
 
-func TestUnchangedLinesAreSkipped(t *testing.T) {
+// paintAfter draws first, then next, and returns the bytes of the repaint.
+func paintAfter(t *testing.T, first, next []string) string {
+	t.Helper()
 	var out bytes.Buffer
 	c := newClock()
-	step := 0
-	lines := func(scan.Progress) []string {
-		if step == 0 {
-			return []string{"alpha-one", "beta-two", "gamma-three"}
-		}
-		return []string{"alpha-one", "beta-CHANGED", "gamma-three"}
-	}
-	r := open(&out, c, lines, 0, 100*time.Millisecond)
-	r.Publish(obs(1, 10, 0, 1))
-	first := out.Len()
-	step = 1
+	r := open(&out, c, steps(first, next), 0, 100*time.Millisecond)
+	r.Request()
+	drawn := out.Len()
 	c.advance(100 * time.Millisecond)
-	r.Publish(obs(2, 20, 0, 2))
-	repaint := out.String()[first:]
-	if !strings.Contains(repaint, "beta-CHANGED") {
+	r.Request()
+	return out.String()[drawn:]
+}
+
+// TestUnchangedLinesAreSkipped proves a repaint passes over an unchanged line
+// and rewrites a changed one from its first changed cell (Publish.4).
+func TestUnchangedLinesAreSkipped(t *testing.T) {
+	repaint := paintAfter(t, []string{"alpha-one", "beta-two", "gamma-three"}, []string{"alpha-one", "beta-CHANGED", "gamma-three"})
+	if !strings.Contains(repaint, "CHANGED") {
 		t.Fatalf("Publish.4: the changed line was not repainted: %q", repaint)
 	}
-	for _, unchanged := range []string{"alpha-one", "gamma-three"} {
+	for _, unchanged := range []string{"alpha-one", "gamma-three", "beta-"} {
 		if strings.Contains(repaint, unchanged) {
-			t.Fatalf("Publish.4: the unchanged line %q was repainted: %q", unchanged, repaint)
+			t.Fatalf("Publish.4: the unchanged text %q was repainted: %q", unchanged, repaint)
 		}
 	}
-	if !strings.Contains(repaint, "\x1b[2K") {
-		t.Fatalf("Publish.4: the changed line was not cleared first: %q", repaint)
+	if !strings.Contains(repaint, "\r\x1b[5C") {
+		t.Fatalf("Publish.4: the repaint did not start at the first changed column: %q", repaint)
 	}
 }
 
+// TestRepaintTouchesOnlyChangedCells proves a phase line whose spinner and
+// clock moved is rewritten in those cells alone, with its colours.
+func TestRepaintTouchesOnlyChangedCells(t *testing.T) {
+	cyan := "\x1b[36m"
+	before := "  \x1b[32m✓\x1b[0m walk <0.1s   " + cyan + "⠋\x1b[0m inspect 1.3s"
+	after := "  \x1b[32m✓\x1b[0m walk <0.1s   " + cyan + "⠙\x1b[0m inspect 1.4s"
+	repaint := paintAfter(t, []string{before, "rows"}, []string{after, "rows"})
+	want := "\r\x1b[17C\x1b[0m" + cyan + "⠙\x1b[0m" + "\r\x1b[29C4"
+	if !strings.Contains(repaint, want) {
+		t.Fatalf("Publish.4: repaint = %q, want the spinner cell and the digit alone: %q", repaint, want)
+	}
+	for _, unchanged := range []string{"walk", "inspect", "rows"} {
+		if strings.Contains(repaint, unchanged) {
+			t.Fatalf("Publish.4: repaint = %q rewrote %q", repaint, unchanged)
+		}
+	}
+	shorter := paintAfter(t, []string{"total 1.2 MB · more"}, []string{"total 1.2 MB"})
+	if !strings.Contains(shorter, "\r\x1b[12C\x1b[K") {
+		t.Fatalf("Publish.4: a shorter line's tail was not cleared: %q", shorter)
+	}
+}
+
+// TestRepaintPlacesCellsByDisplayWidth proves a repaint lands each changed
+// cell at its display column, by tui.RuneCells: a wide rune takes two, a
+// combining mark none; a cell whose width changed rewrites the rest of the
+// line, and a line holding a control rune is rewritten whole.
+func TestRepaintPlacesCellsByDisplayWidth(t *testing.T) {
+	cases := []struct {
+		name       string
+		prev, next string
+		want       string
+		absent     []string
+	}{
+		{"CJK", "名前 one", "名前 two", "\r\x1b[5Ctwo", []string{"名", "\x1b[2K"}},
+		{"emoji", "🚀 x", "🚀 y", "\r\x1b[3Cy", []string{"🚀", "\x1b[2K"}},
+		{"combining mark", "e\u0301 x", "e\u0301 y", "\r\x1b[2Cy", []string{"e\u0301", "\x1b[2K"}},
+		{"width change", "ab cd", "a名 cd", "\r\x1b[1C名 cd", []string{"\x1b[2K"}},
+		{"control rune", "a\tb", "a\tc", "\r\x1b[2Ka\tc", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repaint := paintAfter(t, []string{tc.prev}, []string{tc.next})
+			if !strings.Contains(repaint, tc.want) {
+				t.Fatalf("repaint = %q, want %q", repaint, tc.want)
+			}
+			for _, a := range tc.absent {
+				if strings.Contains(repaint, a) {
+					t.Fatalf("repaint = %q rewrote %q", repaint, a)
+				}
+			}
+		})
+	}
+}
+
+// TestFrameKeepsGeometry proves the first frame draws its block without a
+// cursor move, a grown block appends its new lines, and a shrunk block clears
+// the lines it no longer draws and leaves the cursor below the new block.
 func TestFrameKeepsGeometry(t *testing.T) {
-	var out bytes.Buffer
-	c := newClock()
 	thirteen := make([]string, 13)
 	for i := range thirteen {
 		thirteen[i] = fmt.Sprintf("row-%d", i)
 	}
-	lines := static(thirteen...)
-	r := open(&out, c, lines, 0, 100*time.Millisecond)
-	r.Publish(obs(1, 10, 0, 1))
-	if got := strings.Count(out.String(), "\n"); got != 13 {
-		t.Fatalf("Publish.4: the frame drew %d lines, want 13", got)
+	var out bytes.Buffer
+	r := open(&out, newClock(), static(thirteen...), 0, 100*time.Millisecond)
+	r.Request()
+	if out.String() != strings.Join(thirteen, "\n")+"\n" {
+		t.Fatalf("Publish.5: the first frame is not the lines: %q", out.String())
 	}
-	if strings.Contains(out.String(), "\x1b[1A") || strings.Contains(out.String(), "\x1b[1B") {
-		t.Fatalf("Publish.4: the first frame moved the cursor: %q", out.String())
+	grown := paintAfter(t, thirteen[:12], thirteen)
+	if strings.Count(grown, "row-") != 1 || !strings.HasSuffix(grown, "row-12\n") {
+		t.Fatalf("Publish.4: the grown frame = %q, want row-12 appended alone", grown)
 	}
-
-	var grown bytes.Buffer
-	c = newClock()
-	step := 0
-	grow := func(scan.Progress) []string {
-		if step == 0 {
-			return thirteen[:12]
-		}
-		return thirteen
-	}
-	r = open(&grown, c, grow, 0, 100*time.Millisecond)
-	r.Publish(obs(1, 10, 0, 1))
-	first := grown.Len()
-	step = 1
-	c.advance(100 * time.Millisecond)
-	r.Publish(obs(2, 20, 0, 2))
-	if got := strings.Count(grown.String()[first:], "\n"); got != 13 {
-		t.Fatalf("Publish.4: the grown frame drew %d lines, want 13", got)
-	}
-	if got := strings.Count(grown.String(), "row-12"); got != 1 {
-		t.Fatalf("Publish.4: the grown frame drew row-12 %d times, want 1", got)
+	shrunk := paintAfter(t, thirteen, thirteen[:10])
+	if strings.Count(shrunk, "\x1b[2K") != 3 || !strings.HasSuffix(shrunk, "\x1b[3A\r") || strings.Contains(shrunk, "row-") {
+		t.Fatalf("Publish.4: the shrunk frame = %q, want three lines cleared and the cursor below row-9", shrunk)
 	}
 }
 
-func TestMonotoneObservations(t *testing.T) {
-	base := obs(10, 1000, 100, 3)
-	for _, tt := range []struct {
-		name string
-		next scan.Progress
+// TestSizeBoundsTheBlock proves the frame asks for a block at the terminal's
+// width that fits under the cursor, and passes rows 0, the compact block, for a
+// terminal that reports no height: no Size, or a 0x0 pty.
+func TestSizeBoundsTheBlock(t *testing.T) {
+	sizes := map[string]struct {
+		size       func() (int, int)
+		rows, cols int
 	}{
-		{"files", obs(9, 2000, 200, 4)},
-		{"bytes", obs(11, 999, 200, 4)},
-		{"lines", obs(11, 2000, 99, 4)},
-		{"dirs", obs(11, 2000, 200, 2)},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			var out bytes.Buffer
-			c := newClock()
-			r := open(&out, c, static("one", "two"), 0, 100*time.Millisecond)
-			r.Publish(base)
-			drawn := out.Len()
-			if drawn == 0 {
-				t.Fatal("Publish.6: the baseline observation drew nothing")
-			}
-			c.advance(100 * time.Millisecond)
-			r.Publish(tt.next)
-			if out.Len() != drawn {
-				t.Fatalf("Publish.6: the decreasing %s observation drew %q", tt.name, out.String()[drawn:])
-			}
-		})
+		"80x24":   {func() (int, int) { return 80, 24 }, 23, 80},
+		"0x0 pty": {func() (int, int) { return 0, 0 }, 0, 0},
+		"no size": {nil, 0, 0},
 	}
+	for name, tc := range sizes {
+		var asked [][2]int
+		r := frame.New(frame.Options{Out: io.Discard, Enabled: true, Size: tc.size, Now: newClock().now, Lines: func(rows, cols int) []string {
+			asked = append(asked, [2]int{rows, cols})
+			return []string{"x"}
+		}})
+		r.Request()
+		if len(asked) != 1 || asked[0] != [2]int{tc.rows, tc.cols} {
+			t.Fatalf("%s: asked %v, want rows %d at %d columns", name, asked, tc.rows, tc.cols)
+		}
+	}
+}
+
+// TestResizeRedrawsWhole proves a frame after the terminal changed size
+// clears from the block's top to the end of the screen and draws every line
+// whole at the new size, so no stale cell of the old layout survives.
+func TestResizeRedrawsWhole(t *testing.T) {
+	var out bytes.Buffer
+	c := newClock()
+	cols := 100
+	r := frame.New(frame.Options{
+		Out: &out, Enabled: true, Interval: 100 * time.Millisecond, Now: c.now,
+		Size: func() (int, int) { return cols, 24 },
+		Lines: func(_, columns int) []string {
+			return []string{fmt.Sprintf("phase %d", columns), "strip", "total"}
+		},
+	})
+	r.Request()
+	drawn := out.Len()
+	c.advance(time.Second)
+	r.Request()
+	if out.Len() != drawn {
+		t.Fatalf("an unchanged frame at an unchanged size was repainted: %q", out.String()[drawn:])
+	}
+	cols = 60
+	c.advance(time.Second)
+	r.Request()
+	redraw := out.String()[drawn:]
+	if want := "\x1b[3A\r\x1b[Jphase 60\nstrip\ntotal\n"; redraw != want {
+		t.Fatalf("redraw = %q, want %q", redraw, want)
+	}
+}
+
+// lockedBuffer is a buffer the ticker and the test share.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestTickerRepaintsAndExits proves the ticker repaints without a request, so
+// a clock moves, once per tick, and that its goroutine has exited when Erase
+// returns. The frame runs in a synctest bubble: 3 ms of fake time are exactly
+// 3 ticks, and the bubble fails a ticker left running.
+func TestTickerRepaintsAndExits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out lockedBuffer
+		var mu sync.Mutex
+		n := 0
+		r := frame.New(frame.Options{Out: &out, Enabled: true, Tick: time.Millisecond, Lines: func(int, int) []string {
+			mu.Lock()
+			defer mu.Unlock()
+			n++
+			return []string{fmt.Sprintf("tick %d", n)}
+		}})
+		r.Start()
+		r.Start()
+		time.Sleep(3 * time.Millisecond)
+		synctest.Wait()
+		mu.Lock()
+		ticks := n
+		mu.Unlock()
+		if ticks != 3 {
+			t.Fatalf("the ticker painted %d frames in 3 ticks, want 3", ticks)
+		}
+		r.Erase()
+		erased := out.String()
+		time.Sleep(5 * time.Millisecond)
+		r.Start()
+		r.Request()
+		synctest.Wait()
+		if out.String() != erased {
+			t.Fatalf("Erase.2: the frame wrote after Erase: %q", out.String()[len(erased):])
+		}
+	})
 }
 
 type failing struct{ attempts int }
@@ -268,13 +396,13 @@ func (f *failing) Write([]byte) (int, error) {
 func TestWriteFailureDisables(t *testing.T) {
 	out := &failing{}
 	c := newClock()
-	r := frame.New(frame.Options{Out: out, Enabled: true, Now: c.now, Lines: static("one")})
-	r.Publish(obs(1, 10, 0, 1))
+	r := frame.New(frame.Options{Out: out, Enabled: true, Now: c.now, Lines: steps([]string{"one"}, []string{"two"})})
+	r.Request()
 	if out.attempts != 1 {
 		t.Fatalf("Publish.7: wrote %d times, want 1", out.attempts)
 	}
 	c.advance(time.Second)
-	r.Publish(obs(2, 20, 0, 2))
+	r.Request()
 	r.Erase()
 	if out.attempts != 1 {
 		t.Fatalf("Publish.7: retried the failed write %d times", out.attempts-1)
@@ -285,15 +413,15 @@ func TestErase(t *testing.T) {
 	var out bytes.Buffer
 	c := newClock()
 	r := open(&out, c, static("alpha", "beta", "gamma"), 0, 100*time.Millisecond)
-	r.Publish(obs(1, 10, 0, 1))
+	r.Request()
 	frameAt := out.Len()
 	if frameAt == 0 {
 		t.Fatal("Erase.1: nothing to erase")
 	}
 	r.Erase()
 	cleared := out.String()[frameAt:]
-	if got := strings.Count(cleared, "\x1b[2K"); got != 3 {
-		t.Fatalf("Erase.1: cleared %d lines, want 3: %q", got, cleared)
+	if got := strings.Count(cleared, "\x1b[2K"); got != 3 || !strings.HasSuffix(cleared, "\x1b[J") {
+		t.Fatalf("Erase.1: cleared %d lines, want 3 and the screen below the block's top: %q", got, cleared)
 	}
 	for _, text := range []string{"alpha", "beta", "gamma"} {
 		if strings.Contains(cleared, text) {
@@ -302,7 +430,7 @@ func TestErase(t *testing.T) {
 	}
 	erased := out.Len()
 	c.advance(time.Second)
-	r.Publish(obs(2, 20, 0, 2))
+	r.Request()
 	r.Erase()
 	if out.Len() != erased {
 		t.Fatalf("Erase.2: wrote after Erase: %q", out.String()[erased:])
@@ -311,32 +439,27 @@ func TestErase(t *testing.T) {
 
 func TestEraseWithoutAFrame(t *testing.T) {
 	var out bytes.Buffer
-	c := newClock()
-	r := open(&out, c, static("alpha"), 0, 100*time.Millisecond)
+	r := open(&out, newClock(), static("alpha"), 0, 100*time.Millisecond)
 	r.Erase()
 	if out.Len() != 0 {
 		t.Fatalf("Erase.1: Erase without a frame wrote %q", out.String())
 	}
 }
 
-func TestFramePreservesViewContract(t *testing.T) {
-	rows := []string{
-		"8 files · ~40 B · ?",
-		"  entry  files  size  share  largest inside",
-		"  ■ src      4  20 B    50%  one 12 · two 3",
-		"  ■ docs     2  10 B    25%  three ?",
-		"  ■ main.go  -   8 B    20%  ?",
-		"  ■ a.go     -  ~4 B    <1%  9 lines",
-		"  ■ b.go     -  ~4 B    <1%  9 lines",
-		"  ■ c.go     -  ~4 B    <1%  9 lines",
-		"  partial: walk deadline 2s · skipped 1",
-	}
+func TestFrameSkipsAnEmptyOrUnchangedBlock(t *testing.T) {
 	var out bytes.Buffer
 	c := newClock()
-	r := open(&out, c, static(rows...), 0, 100*time.Millisecond)
-	r.Publish(obs(8, 40, -1, 3))
-	want := strings.Join(rows, "\n") + "\n"
-	if out.String() != want {
-		t.Fatalf("Publish.5: the frame is not the supplied lines:\n got %q\nwant %q", out.String(), want)
+	r := open(&out, c, steps(nil, []string{"one"}, []string{"one"}), 0, 10*time.Millisecond)
+	r.Request()
+	if out.Len() != 0 {
+		t.Fatalf("an empty block drew %q", out.String())
+	}
+	c.advance(10 * time.Millisecond)
+	r.Request()
+	drawn := out.Len()
+	c.advance(10 * time.Millisecond)
+	r.Request()
+	if out.Len() != drawn {
+		t.Fatalf("an unchanged block repainted %q", out.String()[drawn:])
 	}
 }

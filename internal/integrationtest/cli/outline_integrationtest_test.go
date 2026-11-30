@@ -2,20 +2,35 @@ package cli_test
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/baalimago/duls/internal/integrationtest/itest"
 )
 
+// TestScenarioOutlineOfATree pins the visual layout at 150 columns: the phase
+// line with its times masked, the strip, the size view slivingdoc prints plus
+// the role line, and phase 3's sections below it. The files share one mtime,
+// so the hot line ranks by size on any machine.
 func TestScenarioOutlineOfATree(t *testing.T) {
 	t.Parallel()
 	root := fixture(t)
-	res := itest.RunVisual(t, root, 150)
+	for _, name := range []string{"README.md", "meetings/a.md", "meetings/b.md", "meetings/c.md", "people/ana.md", "people/ben.md"} {
+		if err := os.Chtimes(filepath.Join(root, filepath.FromSlash(name)), time.Unix(1e9, 0), time.Unix(1e9, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res := itest.RunOnTTY(t, root, 150, "-r", "0")
 	if res.Code != 0 || res.Stderr != "" {
 		t.Fatalf("duls = %d, %q; want 0", res.Code, res.Stderr)
 	}
 	want := strings.Join([]string{
+		"  ✓ walk #s   ✓ count #s   ✓ inspect #s",
+		strings.Repeat("█", 150),
+		"",
 		"  6 files · 420 B · 84 lines",
 		"  types  100% .md",
 		"  lines  100% docs",
@@ -24,9 +39,19 @@ func TestScenarioOutlineOfATree(t *testing.T) {
 		"  meetings        3  150 B    36% a.md 10 · b.md 10 · c.md 10",
 		"  README.md       -  100 B      - 20 lines",
 		"",
+		"  inspected 6 of 6",
+		"  text      ████████████████████████ 100%      6  .md · 84 words",
+		"  hot  README.md 100 B · people/ana.md 85 B · people/ben.md 85 B · meetings/a.md 50 B · meetings/b.md 50 B · meetings/c.md 50 B (size)",
+		"",
+		"  text         185 B  duplicated in 3 files       meetings 100 B · people 85 B",
+		"  text             5  notes with no inbound link  meetings 3 · people 2",
+		"",
 	}, "\n")
-	if res.Stdout != want {
-		t.Fatalf("view =\n%s\nwant\n%s", res.Stdout, want)
+	if got := itest.Report(res.Stdout); got != want {
+		t.Fatalf("report =\n%s\nwant\n%s", got, want)
+	}
+	if view := itest.Layout(res.Stdout); !strings.HasPrefix(view, "  6 files · 420 B · 84 lines\n") || !strings.HasSuffix(view, "  README.md       -  100 B      - 20 lines\n") {
+		t.Fatalf("size view = %q, want the totals to the last row", view)
 	}
 }
 

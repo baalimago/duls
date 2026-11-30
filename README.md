@@ -29,22 +29,38 @@ Very simple:
 
 ```
 $ duls
-[colours]
+  ✓ walk <0.1s   ✓ count <0.1s   ✓ inspect <0.1s
+████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████
 
-  ~957 files · ~1.6 GB · ~0 lines
-  types  65% .jpg · 29% .png · 2% (none) · 1% .pdf · 0% .jpeg · 0% .webp · +17 more
-  entry         files      size  share largest inside, without a row of its own
-  ■ Pictures        910    1.0 GB    64% Screenshots 211 · 25-10-26-kappadokien.jpg ? · test 2 · kinoview-logo.png…
-  ■ Downloads        23  574.4 MB    36% chatgpt_amd64.deb ? · Antigravity.tar.gz ? · Telegram Desktop 4 · Tiedote…
-  ■ go              ~13 ~182.6 MB   ~12%
-  ■ Documents     ~4.1k ~154.2 MB   ~10%
-  ■ Recordings        4  533.0 kB    <1% meetings 4
-  ■ bin              17   38.8 kB    <1% record-meeting ? · meeting ? · goal-loop ? · sandbox ? · tools 8 · worklo…
-  ■ snap              2    3.7 kB    <1% libreoffice 2 · android-studio 0 · firefox 0 · firmware-updater 0 · gimp …
-  ■ +10 smaller       0       0 B     0%
-  partial: walk deadline 2s · not scanned 957
+  135 files · 1.1 MB · 24.1k lines
+  types  62% .go · 30% .md · 3% .sh · 1% (none) · 1% .gif · 1% .mod · +2 more
+  lines  40% source · 37% test · 22% docs · <1% other · <1% config · <1% generated
+  entry                        files     size  share largest inside, without a row of its own
+  ■ internal                        81 565.2 kB    50% integrationtest 18 · inspect 9 · scan 16 · view 4 · app 7 · meas…
+  ■   integrationtest               18  96.9 kB     9% cli 14 · itest 4
+  ■ img                             19 230.4 kB    20% duls-demo.gif ? · duls-demo 17 · duls-demo.tape 82
+  ■ architecture                    16 138.9 kB    12% inspect.md 273 · scan.md 245 · overview.md 227 · agent.md 212 · …
+  ■ worklogs                         9 136.2 kB    12% 2026-10-24-scan-redesign 9
+  ■   2026-10-24-scan-redesign       9 136.2 kB    12% README.md 511 · phase-7-run.md 244 · phase-1-walk.md 263 · phase…
+  ■ AGENTS.md                        -  25.8 kB      - 464 lines
+  ■ cmd                              2  16.8 kB     1% duls 2
+  skipped 1 · cache reused
 
+  inspected 135 of 135
+  code      ██████████▍           52%     89  .go .sh .sum · 1 Go module · 16 packages
+  text      █████▌                28%     45  .md (none) .mod +1 · 47.3k words · 141 links
+  image     ████                  20%      1  .gif · 1400×500
+  hot  internal/scan/walk.go 1.7k · internal/measure/measure.go 1.3k · internal/plan/plan.go 1.1k (git, 8 commits)
+
+  text            21  notes with no inbound link  worklogs/2026-10-24-scan-redesign 8 · img/duls-demo/notes/decisions 3…
+  code             2  Go packages without a test  . 1 · internal/integrationtest/itest 1
 ```
+
+The first line times each phase while it runs. The size view follows it, and
+below it phase 3: what the content holds, by kind, what is hot, and what
+stands out. The report draws live while the run works and prints whole at the
+end; a terminal too short for it shows the phase line, the strip and the
+totals until then.
 
 ## What it counts
 
@@ -75,6 +91,25 @@ carries each role's file count and proven lines under `roles`; they are exact
 when `totals.linesExact` is true. [architecture/role.md](architecture/role.md)
 lists every rule.
 
+After the count, inside the same `-t` deadline, duls reads file content and
+states measured facts only. The JSON document carries them under `inspect`.
+Each file gets a kind from its content (image, video, audio, document,
+archive, code, text, other), with image dimensions, zip entries, words,
+markdown links, broken links and open tasks, Go packages without a test, and
+exact duplicates by sha256 (hard links count once), plus a `notes` list of
+what stands out, and `activity`: the files recent commits changed most, from
+a read-only `git log` that never runs a program the repository configures, or
+the newest or largest files when git cannot say, and why. It is a bounded
+summary, a few kilobytes at any tree size:
+each list holds its largest items and counts the rest. A file it cannot read
+is counted, never a failure. `accounting.stopped` names `inspect` when the
+deadline cut it.
+[architecture/inspect.md](architecture/inspect.md) has the rules.
+
+Ctrl-C stops a run the way a spent deadline does: duls prints what it holds,
+the footer says `partial: <phase> interrupt` (`"cause":"interrupt"` in the
+JSON), and it exits 0. A second Ctrl-C quits at once.
+
 `df` answers a different question: it counts the blocks the whole device
 allocates, including what no walk can reach. That is directories this user may
 not read, mounts the walk leaves, the filesystem's own tables, and space no
@@ -97,7 +132,17 @@ for the complete list.
 | `-t`, `--timeout` | `2s`    | Run deadline; `0` removes it and the large-file count cap.          |
 | `--all-types`     | off     | Disable the extension deny-list when counting lines.                |
 | `-bytes`          | off     | Exact byte counts instead of SI units; visual view only.            |
-| `-r`, `--refresh` | `15m`   | How long a stored line count stays trusted; `0` disables the cache. |
+| `-r`, `--refresh` | `168h`  | How long a stored fact stays trusted (7 days); `0` disables the cache. |
+
+The cache lives in `$XDG_CACHE_HOME/duls/v1` (or `~/.cache/duls/v1`): 256
+shards of at most 1 MiB, so at most 256 MiB, enough for about 3.8 million
+files; a shard over its cap evicts its least recently used directories down
+to 7/8. A writer appends what each run proves while it works, and after the
+answer the run waits at most 1 s for it to finish. Its files are
+`log-NNN.log`, so it shares `duls/v1` with release v0.1.1's `shard-NNN.bin`
+files without touching them. The cache's directory moves only at a
+release; during development a stale record is a miss. A relative
+`XDG_CACHE_HOME` is ignored, as the XDG spec says.
 
 ## Development
 

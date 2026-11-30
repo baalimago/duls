@@ -108,23 +108,20 @@ func TestWithProcessEnvFillsTheEnvironment(t *testing.T) {
 	}
 }
 
-// TestCancelIsAnError proves a cancelled context is one error line and exit 1,
-// with no view (CLI.8, I11). A process cannot observe a cancel: the command
-// installs no signal handler and its surface has no cancel input.
-func TestCancelIsAnError(t *testing.T) {
+// TestInterruptRendersThePartialView proves an ended context, which main.go
+// derives from the first SIGINT, is a cut and not a failure: the view of what
+// is held, its cause named, exit 0 and no error line (CLI.8, I11).
+func TestInterruptRendersThePartialView(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var out, errOut strings.Builder
 	code := Run(ctx, []string{"duls", root}, app.Options{Stdout: &out, Stderr: &errOut, Cwd: root})
-	if code != 1 || out.String() != "" {
-		t.Fatalf("Run = %d, %q; want exit 1 and no view", code, out.String())
+	if code != 0 || errOut.String() != "" {
+		t.Fatalf("Run = %d, %q; want exit 0 and no error line", code, errOut.String())
 	}
-	if !strings.HasPrefix(errOut.String(), "error: ") || strings.Count(errOut.String(), "\n") != 1 {
-		t.Fatalf("stderr = %q, want exactly one error line", errOut.String())
-	}
-	if !strings.Contains(errOut.String(), "context canceled") {
-		t.Fatalf("stderr = %q, want it to name the cancel", errOut.String())
+	if !strings.Contains(out.String(), `"stopped":"walk","cause":"interrupt"`) {
+		t.Fatalf("stdout = %q, want the document of the interrupted walk", out.String())
 	}
 }
