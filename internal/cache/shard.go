@@ -257,7 +257,7 @@ func (sh *shard) compact(low int64, tempDir string, now time.Time, refresh time.
 		}
 		out = append(out, frames...)
 	}
-	temp, err := os.CreateTemp(tempDir, "tmp-")
+	temp, err := os.CreateTemp(tempDir, "log-tmp-")
 	if err != nil {
 		return err
 	}
@@ -307,8 +307,12 @@ func shardOf(dir string) int {
 	return int(crc32.Checksum([]byte(dir), crcTable) % shardCount)
 }
 
+// shardPath names a shard's log, `log-NNN.log`. The store shares duls/v1
+// with release v0.1.1, whose `shard-NNN.bin` and `tmp-*` files it never
+// names, and whose pruning of every `shard-*` file never names its own
+// (architecture/cache.md).
 func shardPath(dir string, idx int) string {
-	return filepath.Join(dir, "shard-"+threeDigits(idx)+".log")
+	return filepath.Join(dir, "log-"+threeDigits(idx)+".log")
 }
 
 func threeDigits(n int) string {

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -46,13 +47,29 @@ func RunOnTTYEnv(t *testing.T, dir string, cols int, env []string, args ...strin
 }
 
 // RunOnTTYInterrupted runs duls on a pseudo-terminal and sends it one SIGINT
-// when its first bytes arrive: a frame on the terminal proves the run is
-// under way and its handler installed.
-func RunOnTTYInterrupted(t *testing.T, dir string, cols int, args ...string) Result {
+// once it holds a regular file below watch open. The walk opens no file, so
+// an open file proves a later phase is under way and the handler installed;
+// the first frame is no such proof, since it is drawn while the walk runs.
+func RunOnTTYInterrupted(t *testing.T, dir, watch string, cols int, args ...string) Result {
 	t.Helper()
-	return runOnTTY(t, dir, cols, nil, func(cmd *exec.Cmd, _ *os.File) {
-		_ = cmd.Process.Signal(os.Interrupt)
+	var signalled chan bool
+	res := runOnTTY(t, dir, cols, nil, func(cmd *exec.Cmd, _ *os.File) {
+		signalled = make(chan bool, 1)
+		go func() {
+			ok := holdsOpen(cmd.Process.Pid, watch, 10*time.Second)
+			if ok {
+				_ = cmd.Process.Signal(os.Interrupt)
+			}
+			signalled <- ok
+		}()
 	}, args...)
+	if signalled == nil {
+		t.Fatal("duls wrote nothing to the terminal")
+	}
+	if !<-signalled {
+		t.Fatalf("duls never opened a file below %s", watch)
+	}
+	return res
 }
 
 // RunOnTTYTyping runs duls on a pseudo-terminal and types keys into it when

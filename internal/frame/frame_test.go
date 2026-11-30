@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/baalimago/duls/internal/frame"
@@ -350,49 +350,40 @@ func (b *lockedBuffer) String() string {
 }
 
 // TestTickerRepaintsAndExits proves the ticker repaints without a request, so
-// a clock moves, and that its goroutine has exited when Erase returns.
+// a clock moves, once per tick, and that its goroutine has exited when Erase
+// returns. The frame runs in a synctest bubble: 3 ms of fake time are exactly
+// 3 ticks, and the bubble fails a ticker left running.
 func TestTickerRepaintsAndExits(t *testing.T) {
-	baseline := runtime.NumGoroutine()
-	var out lockedBuffer
-	var mu sync.Mutex
-	n := 0
-	r := frame.New(frame.Options{Out: &out, Enabled: true, Tick: time.Millisecond, Lines: func(int, int) []string {
-		mu.Lock()
-		defer mu.Unlock()
-		n++
-		return []string{fmt.Sprintf("tick %d", n)}
-	}})
-	r.Start()
-	r.Start()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	synctest.Test(t, func(t *testing.T) {
+		var out lockedBuffer
+		var mu sync.Mutex
+		n := 0
+		r := frame.New(frame.Options{Out: &out, Enabled: true, Tick: time.Millisecond, Lines: func(int, int) []string {
+			mu.Lock()
+			defer mu.Unlock()
+			n++
+			return []string{fmt.Sprintf("tick %d", n)}
+		}})
+		r.Start()
+		r.Start()
+		time.Sleep(3 * time.Millisecond)
+		synctest.Wait()
 		mu.Lock()
 		ticks := n
 		mu.Unlock()
-		if ticks >= 3 {
-			break
+		if ticks != 3 {
+			t.Fatalf("the ticker painted %d frames in 3 ticks, want 3", ticks)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the ticker painted %d frames in 5s, want 3", ticks)
+		r.Erase()
+		erased := out.String()
+		time.Sleep(5 * time.Millisecond)
+		r.Start()
+		r.Request()
+		synctest.Wait()
+		if out.String() != erased {
+			t.Fatalf("Erase.2: the frame wrote after Erase: %q", out.String()[len(erased):])
 		}
-		time.Sleep(time.Millisecond)
-	}
-	r.Erase()
-	// Erase has joined the ticker, but a goroutine past its last statement is
-	// still counted until the runtime reaps it, so wait for that, not a retry.
-	for deadline := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > baseline; {
-		if time.Now().After(deadline) {
-			t.Fatalf("goroutines = %d after Erase, want at most %d", runtime.NumGoroutine(), baseline)
-		}
-		runtime.Gosched()
-	}
-	erased := out.String()
-	time.Sleep(5 * time.Millisecond)
-	r.Start()
-	r.Request()
-	if out.String() != erased {
-		t.Fatalf("Erase.2: the frame wrote after Erase: %q", out.String()[len(erased):])
-	}
+	})
 }
 
 type failing struct{ attempts int }

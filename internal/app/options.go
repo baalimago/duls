@@ -117,21 +117,23 @@ func EnvLookup(env []string) func(string) string {
 	return func(name string) string { return values[name] }
 }
 
-// cacheDir is the record store's root: $XDG_CACHE_HOME/duls/v2, or
-// $HOME/.cache/duls/v2 when XDG_CACHE_HOME is unset, as the XDG base directory
-// spec says. It is empty, which means the store is off, only when both are
-// unset (CLI.7).
+// cacheDir is the record store's root: $XDG_CACHE_HOME/duls/v1, or
+// $HOME/.cache/duls/v1 when XDG_CACHE_HOME is unset or relative, as the XDG
+// base directory spec says, which ignores a relative value: it would name a
+// directory of the scanned tree. It is empty, which means the store is off,
+// only when neither gives a directory. The directory moves only at a release
+// (architecture/cache.md).
 func (o Options) cacheDir() string {
 	lookup := EnvLookup(o.Env)
 	base := lookup("XDG_CACHE_HOME")
-	if base == "" {
+	if !filepath.IsAbs(base) {
 		home := lookup("HOME")
 		if home == "" {
 			return ""
 		}
 		base = filepath.Join(home, ".cache")
 	}
-	return filepath.Join(base, "duls", "v2")
+	return filepath.Join(base, "duls", "v1")
 }
 
 func environ(env []string) map[string]string {

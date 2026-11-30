@@ -2,12 +2,13 @@ package activity
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/baalimago/duls/internal/integrationtest/itest"
 
 	"github.com/baalimago/duls/internal/scan"
 )
@@ -27,21 +28,7 @@ done
 exit 2
 `
 
-func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "duls-activity-")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	stand = filepath.Join(dir, "git")
-	if err := os.WriteFile(stand, []byte(standScript), 0o755); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	code := m.Run()
-	_ = os.RemoveAll(dir)
-	os.Exit(code)
-}
+func TestMain(m *testing.M) { itest.MainWithStandIn(m, "git", standScript, &stand) }
 
 // fakeGit answers rev-parse and log with the given shell snippets, and returns
 // the options that run the stand-in and the directory it records into.
@@ -171,7 +158,10 @@ func TestReadKeepsAPrefixWithANewline(t *testing.T) {
 
 // TestReadCapsGit proves git has its own cap whatever the run's deadline: a
 // git that blocks, as on a FIFO named .gitattributes, is killed at the cap
-// and its log is cut with no cause, since the run itself was not cut.
+// and its log is cut with no cause, since the run itself was not cut. The cap
+// is the reader's own timer around a real process, which no event reaches,
+// so the test runs on real time with a 50 ms cap; a git killed before or
+// after it starts is cut the same way.
 func TestReadCapsGit(t *testing.T) {
 	t.Parallel()
 	for name, tt := range map[string]struct{ revParse, log string }{
@@ -179,7 +169,7 @@ func TestReadCapsGit(t *testing.T) {
 		"log":       {canned(t, "true\nfalse\n\n"), "exec sleep 30"},
 	} {
 		opts, _ := fakeGit(t, tt.revParse, tt.log)
-		opts.Cap = 200 * time.Millisecond
+		opts.Cap = 50 * time.Millisecond
 		start := time.Now()
 		got := Read(context.Background(), t.TempDir(), opts)
 		if got.Status != GitCut || got.Stopped != scan.StopNone || time.Since(start) > 5*time.Second {
@@ -192,12 +182,21 @@ func TestReadCapsGit(t *testing.T) {
 }
 
 // TestReadDropsACutLog proves a git the context ends is killed at once, its
-// output is dropped, and the cause is named.
+// output is dropped, and the cause is named. The log is cut on an event: the
+// stand-in git writes to a FIFO when its log starts, and the test then ends
+// the context as a spent deadline.
 func TestReadDropsACutLog(t *testing.T) {
 	t.Parallel()
-	opts, _ := fakeGit(t, canned(t, "true\nfalse\n\n"), "exec sleep 30")
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
+	started, running := itest.Started(t)
+	opts, _ := fakeGit(t, canned(t, "true\nfalse\n\n"), started+"exec sleep 30")
+	ctx := itest.NewCut(context.DeadlineExceeded)
+	go func() {
+		select {
+		case <-running:
+			ctx.End()
+		case <-t.Context().Done():
+		}
+	}()
 	start := time.Now()
 	got := Read(ctx, t.TempDir(), opts)
 	if got.Status != GitCut || got.Stopped != scan.StopDeadline || time.Since(start) > 5*time.Second {

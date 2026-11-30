@@ -11,7 +11,7 @@ ordered, or how shares and the peek column are computed.
 
 | File | Purpose |
 |------|---------|
-| `internal/plan/plan.go` | `Planner`, `Plan`, `View`, `Entry`, `Item`, `Totals`, `TypeShare`, `RoleShare`, `roleShares`, `Measured`, `Kind`, `Entries`, `Children`, `Palette`, `Share`, `tree`, `row`, `group`, `totals`. |
+| `internal/plan/plan.go` | `Planner`, `Plan`, `View`, `Entry`, `Item`, `Totals`, `TypeShare`, `RoleShare`, `roleShares`, `Measured`, `Kind`, `Entries`, `Children`, `Palette`, `Share`, `tree`, `tree.unnamed`, `foldedEntry`, `row`, `group`, `totals`. |
 | `internal/scan/walk.go` | `Snapshot`, `Dir`, `Child`, `Stop`: the facts the planner reads. |
 | `internal/measure/measure.go` | `Result`, which the caller maps to `Measured`. |
 | `internal/app/run.go` | The one caller: it maps `Snapshot` and `Result` to `Plan`. |
@@ -22,9 +22,12 @@ ordered, or how shares and the peek column are computed.
 Plan(snapshot, measured)
   totals            files, bytes, lines, declared completeness, footer counts
   tree              one node per directory the walk reported
-  groups            the root's directories and its largest files
+  groups            the root's directories and its named files
+  unnamed           the root's other files: its totals less its directories'
+                    and its named files', counted and summed, never named
   sort              bytes descending, then name
-  fold              keep the first 7 when there are more than 8, fold the rest
+  fold              keep the first 7 when there are more than 8 groups or
+                    any unnamed file, fold the rest and the unnamed files
   promote           a directory with 2 or more files becomes a row while a slot
                     remains, largest first, after its parent
   entry()           a row per group: name, path, files, bytes, exactness,
@@ -51,6 +54,23 @@ A view has 8 row slots. The root's largest entries fill them first, largest
 first. When the root has more than 8 entries, the first 7 become rows and the
 rest fold into one `Folded` row, which names them in their sorted order, sums
 their files and bytes, and renders `+N smaller`.
+
+The walk names only a directory's 6 largest children (`Dir.Kids`, Walk.5), so
+the root's own files beyond them have no name: only their count and bytes are
+known, as the root's totals less its directories' totals and its named
+files. They always fold: the `Folded` row counts them in `More`, adds their
+files and bytes, and its `+N smaller` counts them with the named entries (N =
+`len(Folded) + More`). A root with such files therefore always has a
+`Folded` row, which takes the eighth slot from promotion. Every file and byte
+of the totals is in a top-level row (a file row stands for one file) or the
+folded one, so the top-level rows sum to `Totals.Files` and `Totals.Bytes`.
+The unnamed files make the folded row a lower bound while the root's own
+listing is open (a frontier at the root).
+
+A promoted row needs no such remainder: it is a directory row, whose files
+and bytes are its subtree's totals, and its children that do not fit in its 6
+named ones are counted in `More` and render `+N more`. Only the root's level
+is split into rows, so only the root's unnamed files needed a home.
 
 A directory with 2 or more files and no row of its own is promoted into a
 free slot, largest first, placed after its parent's subtree. A promoted row
@@ -120,6 +140,8 @@ role order. Unlike the types, the roles are not bounded: there are seven.
 ## Gotchas
 
 - A file row reports `Files == 0`; its bytes are its own, so it is always exact.
+  It stands for one file when the rows are summed, and a folded file counts
+  one file in the folded row's `Files`.
   A directory row reports its subtree's files, bytes and share, and is a lower
   bound while its subtree is open.
 - A share never exceeds 100 %: the walk folds the files it counted in an
@@ -134,7 +156,8 @@ role order. Unlike the types, the roles are not bounded: there are seven.
 - `Entry.Depth` counts path elements; the root's rows are depth 0.
 - `Entry.Path` is the row's slash-separated path below the root, so a promoted
   row is `meetings/autumn`. A Folded row has none: it stands for several
-  top-level entries, which it keeps in `Folded`.
+  top-level entries, which it keeps in `Folded`, and for `More` unnamed root
+  files.
 - The planner renders no text. `+N smaller`, `+N more` and the marks are the
   renderer's, and the agent document composes its own folded name.
 

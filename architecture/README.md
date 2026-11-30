@@ -17,7 +17,7 @@ symbols to read before you change them.
 | [scan.md](./scan.md) | Phase 1: the parallel metadata walk, the fact set, the frontier, and progress. |
 | [measure.md](./measure.md) | Phase 2: the dispatch order, the policy, the proof, the accounting, and the deadline. |
 | [inspect.md](./inspect.md) | Phase 3: the content pass, its orchestrator and workers, the kinds, the per-kind facts, duplicates, notes, and the deadline. |
-| [activity.md](./activity.md) | Phase 3's second producer: the read-only git log beside the content pass, its safety, the ranking by churn, mtime or size, the anchors, and the pool. |
+| [activity.md](./activity.md) | Phase 3's second producer: the read-only git log beside the content pass, its safety, the ranking by churn, mtime or size, and the anchors. |
 | [role.md](./role.md) | How a file's path decides its role (source, test, docs, config, generated, vendored, other), and the role line and key. |
 | [plan.md](./plan.md) | How facts become rows: byte ordering, promotion, folding, shares, and the bounds. |
 | [view.md](./view.md) | How a run becomes lines: the phase line, the strip, the columns, width adaptation, marks, the footer, and phase 3's sections. |

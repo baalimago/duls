@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -78,29 +79,36 @@ func TestWalkNeverOpensAFile(t *testing.T) {
 	}
 }
 
+// TestDeadlineReturnsSnapshot proves a deadline that passes while the walk
+// is held returns the snapshot so far, with the unlisted subtrees as its
+// frontier. The walk runs in a synctest bubble: the sink holds the one worker
+// for 100 ms of fake time, the 20 ms deadline passes meanwhile, and the cut
+// lands at the same place on any host.
 func TestDeadlineReturnsSnapshot(t *testing.T) {
 	root := t.TempDir()
 	for _, name := range []string{"a", "b", "c"} {
 		file(t, root, name+"/one", 1)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	sink := &sleepSink{delay: 100 * time.Millisecond}
-	snap, err := scan.New().Walk(ctx, root, scan.WalkOptions{Workers: 1}, sink)
-	if err != nil {
-		t.Fatalf("walk after deadline: %v", err)
-	}
-	if snap.Stopped != scan.StopDeadline {
-		t.Fatalf("Stopped = %v, want StopDeadline", snap.Stopped)
-	}
-	if len(snap.Frontier) == 0 {
-		t.Fatal("no frontier identifies the unfinished subtrees")
-	}
-	for _, path := range snap.Frontier {
-		if path != "a" && path != "b" && path != "c" {
-			t.Fatalf("frontier holds %q, want one of the unlisted directories", path)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		sink := &sleepSink{delay: 100 * time.Millisecond}
+		snap, err := scan.New().Walk(ctx, root, scan.WalkOptions{Workers: 1}, sink)
+		if err != nil {
+			t.Fatalf("walk after deadline: %v", err)
 		}
-	}
+		if snap.Stopped != scan.StopDeadline {
+			t.Fatalf("Stopped = %v, want StopDeadline", snap.Stopped)
+		}
+		if len(snap.Frontier) == 0 {
+			t.Fatal("no frontier identifies the unfinished subtrees")
+		}
+		for _, path := range snap.Frontier {
+			if path != "a" && path != "b" && path != "c" {
+				t.Fatalf("frontier holds %q, want one of the unlisted directories", path)
+			}
+		}
+	})
 }
 
 // TestCutWalkKeepsTheFactsItProved proves a walk cut inside a subtree reports
@@ -112,14 +120,18 @@ func TestCutWalkKeepsTheFactsItProved(t *testing.T) {
 	file(t, root, "b/two", 7)
 	file(t, root, "b/three", 11)
 	file(t, root, "b/deep/four", 13)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	// The third observation is the listing of b, the last one the walk makes: the
-	// sink holds it there until the deadline has passed, so b/deep stays unlisted
-	// and b unfinished (architecture/scan.md). The delay is much longer than the
-	// deadline so a loaded host still cuts the walk at the same place.
-	sink := &nthSleepSink{at: 3, delay: 500 * time.Millisecond}
-	snap, err := scan.New().Walk(ctx, root, scan.WalkOptions{Workers: 1}, sink)
+	var snap scan.Snapshot
+	var err error
+	// The third observation is the listing of b, the last one the walk makes:
+	// the sink holds it there, in a synctest bubble's fake time, until the
+	// deadline has passed, so b/deep stays unlisted and b unfinished
+	// (architecture/scan.md), on any host.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		sink := &nthSleepSink{at: 3, delay: 500 * time.Millisecond}
+		snap, err = scan.New().Walk(ctx, root, scan.WalkOptions{Workers: 1}, sink)
+	})
 	if err != nil {
 		t.Fatalf("walk after deadline: %v", err)
 	}
@@ -421,29 +433,61 @@ func TestChildRefusedForStatIsDeclared(t *testing.T) {
 	}
 }
 
+// TestWalkJoinsWorkers proves every worker has exited when the walk returns:
+// finished, cut by a deadline mid-walk, interrupted mid-walk, and with a
+// refused directory. Each walk runs in its own synctest bubble, which fails a
+// walk that leaves a goroutine behind. A cut lands mid-walk through the
+// Lstat seam: one directory's stat sleeps an hour of fake time, so the other
+// workers finish their band, the 1 ms deadline or interrupt fires, and its
+// cancellation has reached the walk's own context before the stat returns.
+// Waiting on the context's Done would not do: a context closes its Done
+// before it cancels its children.
 func TestWalkJoinsWorkers(t *testing.T) {
-	baseline := runtime.NumGoroutine()
 	success := tree(t, 3, 3)
-	if _, err := scan.New().Walk(context.Background(), success, scan.WalkOptions{Workers: 4}, nil); err != nil {
-		t.Fatal(err)
-	}
-	waitForGoroutines(t, baseline)
+	synctest.Test(t, func(t *testing.T) {
+		if _, err := scan.New().Walk(t.Context(), success, scan.WalkOptions{Workers: 4}, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
 
-	big := tree(t, 40, 5)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancel()
-	if _, err := scan.New().Walk(ctx, big, scan.WalkOptions{Workers: 4}, nil); err != nil {
-		t.Fatal(err)
+	// Two levels: the cut lands while the first band is held, so the second,
+	// every dNN/in, stays unlisted. The walk stats its resolved root, so the
+	// held directory is matched by its name.
+	big := t.TempDir()
+	for i := range 40 {
+		for j := range 5 {
+			file(t, big, fmt.Sprintf("d%02d/in/f%02d", i, j), 1+i+j)
+		}
 	}
-	waitForGoroutines(t, baseline)
-
-	ctx, cancel = context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(time.Millisecond)
-		cancel()
-	}()
-	_, _ = scan.New().Walk(ctx, big, scan.WalkOptions{Workers: 4}, nil)
-	waitForGoroutines(t, baseline)
+	cut := func(path string) (fs.FileInfo, error) {
+		if filepath.Base(path) == "d07" {
+			time.Sleep(time.Hour)
+		}
+		return os.Lstat(path)
+	}
+	for _, tt := range []struct {
+		name string
+		stop scan.Stop
+		ctx  func(context.Context) (context.Context, context.CancelFunc)
+	}{
+		{"deadline", scan.StopDeadline, func(parent context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(parent, time.Millisecond)
+		}},
+		{"interrupt", scan.StopInterrupt, func(parent context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(parent)
+			time.AfterFunc(time.Millisecond, cancel)
+			return ctx, cancel
+		}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := tt.ctx(t.Context())
+			defer cancel()
+			snap, err := scan.New().Walk(ctx, big, scan.WalkOptions{Workers: 4, Lstat: cut}, nil)
+			if err != nil || snap.Stopped != tt.stop || !slices.Contains(snap.Frontier, "d07/in") || snap.Files != 0 {
+				t.Fatalf("%s: snapshot = %v %v %d files, %v; want the walk cut by %v before the second level", tt.name, snap.Stopped, snap.Frontier, snap.Files, err, tt.stop)
+			}
+		})
+	}
 
 	broken := t.TempDir()
 	locked := filepath.Join(broken, "locked")
@@ -454,8 +498,9 @@ func TestWalkJoinsWorkers(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
-	_, _ = scan.New().Walk(context.Background(), broken, scan.WalkOptions{Workers: 4}, nil)
-	waitForGoroutines(t, baseline)
+	synctest.Test(t, func(t *testing.T) {
+		_, _ = scan.New().Walk(t.Context(), broken, scan.WalkOptions{Workers: 4}, nil)
+	})
 }
 
 func TestKidsAreBounded(t *testing.T) {
@@ -626,18 +671,6 @@ func file(t *testing.T, root, rel string, size int) string {
 		t.Fatal(err)
 	}
 	return path
-}
-
-func waitForGoroutines(t *testing.T, baseline int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if runtime.NumGoroutine() <= baseline {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("goroutines = %d, want at most the baseline %d", runtime.NumGoroutine(), baseline)
 }
 
 type recordingSink struct {

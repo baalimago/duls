@@ -80,7 +80,7 @@ func TestEncodeStatesWhatTheRunCouldNotProve(t *testing.T) {
 		`{"name":"sub","kind":"dir","files":3,"lines":null,"exact":false}`,
 		`{"name":"a.md","kind":"file","files":null,"lines":null}`,
 		`"kind":"file","depth":0,"bytes":100,"exact":true,"lines":null`,
-		`{"name":"+2 smaller","kind":"folded","files":2,"bytes":50,"share":12,"exact":false,"names":["a","b"]}`,
+		`{"name":"+2 smaller","kind":"folded","files":2,"bytes":50,"share":12,"exact":false,"names":["a","b"],"more":0}`,
 		`"filesystem":{"total":1000,"used":400,"avail":500}`,
 		`"roles":[{"role":"source","files":7,"lines":12,"share":100},{"role":"other","files":2,"lines":null,"share":null}]`,
 	} {

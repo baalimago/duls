@@ -3,7 +3,6 @@ package activity
 import (
 	"fmt"
 	"reflect"
-	"slices"
 	"testing"
 	"time"
 
@@ -53,9 +52,6 @@ func TestRankByGitCarriesTestsWithTheirSource(t *testing.T) {
 	}
 	if want := []string{"README.md"}; !reflect.DeepEqual(got.Anchors, want) {
 		t.Fatalf("anchors = %v, want %v", got.Anchors, want)
-	}
-	if want := []string{"b.go", "a.go", "c.go", "d.go", "notes.md", "README.md"}; !reflect.DeepEqual(got.Pool, want) {
-		t.Fatalf("pool = %v, want %v", got.Pool, want)
 	}
 }
 
@@ -119,12 +115,11 @@ func TestRankFallsBackToMtimeOrSize(t *testing.T) {
 }
 
 // TestRankBoundsItsLists proves the top files and the anchors keep their
-// bounds and count the rest, while the pool holds PoolFiles ranked files and
-// every anchor, root anchors first.
+// bounds and count the rest, root anchors first.
 func TestRankBoundsItsLists(t *testing.T) {
 	t.Parallel()
 	var files []inspect.File
-	for i := range PoolFiles + 10 {
+	for i := range 210 {
 		files = append(files, file(fmt.Sprintf("f%03d.go", i), int64(i+1), int64(i), ""))
 	}
 	for _, rel := range []string{
@@ -141,9 +136,6 @@ func TestRankBoundsItsLists(t *testing.T) {
 	want := []string{"README.de.md", "README.md", "AGENTS.md", "CLAUDE.md", "go.mod", "Cargo.toml", "main.go", "architecture/README.md"}
 	if !reflect.DeepEqual(got.Anchors, want) || got.AnchorsMore != 3 {
 		t.Fatalf("anchors = %v and %d more, want %v and 3: docs/index.md and the two cmd entry points", got.Anchors, got.AnchorsMore, want)
-	}
-	if len(got.Pool) != PoolFiles+11 || !slices.Contains(got.Pool, "cmd/tool/main.go") || slices.Contains(got.Pool, "worklogs/x/README.md") {
-		t.Fatalf("pool = %d files, want %d ranked plus the 11 older anchors and nothing deeper", len(got.Pool), PoolFiles)
 	}
 }
 

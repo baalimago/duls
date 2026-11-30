@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/baalimago/duls/internal/inspect"
@@ -27,8 +28,10 @@ func open(t *testing.T, dir string) *store {
 	return s.(*store)
 }
 
+// witness is a file's witness from 1998, settled on the wall clock and on a
+// synctest bubble's clock, which starts in 2000.
 func witness(i int) scan.Witness {
-	mod := time.Unix(1_700_000_000+int64(i), 123)
+	mod := time.Unix(900_000_000+int64(i), 123)
 	return scan.Witness{Dev: 42, Ino: uint64(1000 + i), Size: int64(10 + i), Mod: mod, Change: mod.Add(time.Millisecond)}
 }
 
@@ -356,54 +359,66 @@ func TestTouchKeepsAReusedDirectoryRecent(t *testing.T) {
 
 // TestTailSkipsABatchThatWouldOverfillItsShard proves the tail never takes a
 // shard past its cap: a batch that does not fit is skipped and not cached,
-// while a batch for another shard is written.
+// while a batch for another shard is written. The store runs in a synctest
+// bubble, so the writer's tick cannot drain the batch, and compact the
+// shard, before the tail: on a loaded host's wall clock it could.
 func TestTailSkipsABatchThatWouldOverfillItsShard(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	full := dirsIn(13, 419, "/full")
-	base := later()
-	fill(t, dir, 13, full, func(int) time.Time { return base })
-	before := size(t, shardPath(dir, 13))
-	if before > shardCap || before < shardCap-4<<10 {
-		t.Fatalf("the full shard holds %d bytes, want just under %d", before, shardCap)
-	}
-	s := open(t, dir)
-	spill := dirsIn(13, 420, "/full")[419]
-	other := dirsIn(14, 1, "/other")[0]
-	for f := range 200 {
-		s.StoreFact(measure.Fact{Path: fmt.Sprintf("%s/%s%03d", spill, strings.Repeat("s", 20), f), Lines: 1, W: witness(f)})
-	}
-	s.StoreFact(measure.Fact{Path: other + "/x", Lines: 1, W: witness(1)})
-	s.Finish(time.Minute)
-	if after := size(t, shardPath(dir, 13)); after != before {
-		t.Fatalf("the full shard grew from %d to %d bytes in the tail", before, after)
-	}
-	again := open(t, dir)
-	if _, ok := again.LinesIn(other).Lines("x", witness(1)); !ok {
-		t.Fatal("the batch for another shard was not written")
-	}
-	if _, ok := again.LinesIn(spill).Lines(strings.Repeat("s", 20)+"000", witness(0)); ok {
-		t.Fatal("the batch that would overfill its shard was cached")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		full := dirsIn(13, 419, "/full")
+		base := later()
+		fill(t, dir, 13, full, func(int) time.Time { return base })
+		before := size(t, shardPath(dir, 13))
+		if before > shardCap || before < shardCap-4<<10 {
+			t.Fatalf("the full shard holds %d bytes, want just under %d", before, shardCap)
+		}
+		s := open(t, dir)
+		spill := dirsIn(13, 420, "/full")[419]
+		other := dirsIn(14, 1, "/other")[0]
+		for f := range 200 {
+			s.StoreFact(measure.Fact{Path: fmt.Sprintf("%s/%s%03d", spill, strings.Repeat("s", 20), f), Lines: 1, W: witness(f)})
+		}
+		s.StoreFact(measure.Fact{Path: other + "/x", Lines: 1, W: witness(1)})
+		s.Finish(time.Minute)
+		if after := size(t, shardPath(dir, 13)); after != before {
+			t.Fatalf("the full shard went from %d to %d bytes in the tail", before, after)
+		}
+		again := open(t, dir)
+		if _, ok := again.LinesIn(other).Lines("x", witness(1)); !ok {
+			t.Fatal("the batch for another shard was not written")
+		}
+		if _, ok := again.LinesIn(spill).Lines(strings.Repeat("s", 20)+"000", witness(0)); ok {
+			t.Fatal("the batch that would overfill its shard was cached")
+		}
+	})
 }
 
 // TestIdleWriterHealsAShardOverItsCap proves a writer with nothing to write
-// still compacts a shard an older binary or a crash left over its cap.
+// still compacts a shard an older binary or a crash left over its cap, at its
+// first tick. The store runs in a synctest bubble: fake time reaches the
+// writer's tick, and Wait returns once the writer has compacted and waits
+// again.
 func TestIdleWriterHealsAShardOverItsCap(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	base := later()
-	fill(t, dir, 17, dirsIn(17, 500, "/heal"), func(i int) time.Time { return base.Add(time.Duration(i) * time.Second) })
-	if got := size(t, shardPath(dir, 17)); got <= shardCap {
-		t.Fatalf("shard = %d bytes, want it over its cap", got)
-	}
-	open(t, dir)
-	for deadline := time.Now().Add(10 * time.Second); size(t, shardPath(dir, 17)) > shardLow; {
-		if time.Now().After(deadline) {
-			t.Fatalf("an idle writer left the shard at %d bytes, want at most %d", size(t, shardPath(dir, 17)), shardLow)
+	synctest.Test(t, func(t *testing.T) {
+		base := later()
+		fill(t, dir, 17, dirsIn(17, 500, "/heal"), func(i int) time.Time { return base.Add(time.Duration(i) * time.Second) })
+		if got := size(t, shardPath(dir, 17)); got <= shardCap {
+			t.Fatalf("shard = %d bytes, want it over its cap", got)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		open(t, dir)
+		synctest.Wait()
+		if got := size(t, shardPath(dir, 17)); got <= shardCap {
+			t.Fatalf("shard = %d bytes before the writer's first tick, want it untouched", got)
+		}
+		time.Sleep(writeEvery)
+		synctest.Wait()
+		if got := size(t, shardPath(dir, 17)); got > shardLow {
+			t.Fatalf("an idle writer left the shard at %d bytes after its first tick, want at most %d", got, shardLow)
+		}
+	})
 }
 
 // TestStoreNeverExceedsItsCapByMoreThanABatchPerShard proves the hard cap: a
@@ -469,6 +484,48 @@ func TestLargeDirectoryIsSplitIntoRecordsUnder64KiB(t *testing.T) {
 	}
 }
 
+// TestNoRecordPassesItsCap proves the writer never frames a record over
+// recordCap, which the reader would take for a torn tail: a note whose links
+// alone pass the cap keeps its line count and sum and loses what reading it
+// proved, a miss, and the records beside it still read.
+func TestNoRecordPassesItsCap(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s := open(t, dir)
+	links := make([]string, 0, 4000)
+	for i := range 4000 {
+		links = append(links, fmt.Sprintf("notes/meeting-%04d.md", i))
+	}
+	sum := [32]byte{7}
+	s.StoreFact(measure.Fact{Path: "/k/big.md", Lines: 7, W: witness(1)})
+	s.StoreFile(inspect.FileFact{Path: "/k/big.md", W: witness(1), Facts: inspect.FileFacts{
+		Read: true, Kind: inspect.Text, Prose: true, Words: 9000, Links: links, Hashed: true, Sum: sum,
+	}})
+	s.StoreFile(inspect.FileFact{Path: "/k/small.md", W: witness(2), Facts: inspect.FileFacts{Read: true, Kind: inspect.Text, Prose: true, Words: 3}})
+	s.Finish(time.Minute)
+	log, err := os.ReadFile(shardPath(dir, shardOf("/k")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for off := 0; off < len(log); {
+		chunk := cut(log[off:], 1)
+		if len(chunk)-frameHead > recordCap {
+			t.Fatalf("a record of %d bytes, want at most %d", len(chunk)-frameHead, recordCap)
+		}
+		off += len(chunk)
+	}
+	again := open(t, dir).heldIn("/k")
+	if lines, ok := again.Lines("big.md", witness(1)); !ok || lines != 7 {
+		t.Fatalf("big.md lines = %d, %v; want them kept", lines, ok)
+	}
+	if got, ok := again.File("big.md", witness(1)); !ok || got.Read || !got.Hashed || got.Sum != sum {
+		t.Fatalf("big.md = %+v, %v; want its sum kept and its read facts a miss", got, ok)
+	}
+	if got, ok := again.File("small.md", witness(2)); !ok || !got.Read || got.Words != 3 {
+		t.Fatalf("small.md = %+v, %v; want the entry beside the large one read", got, ok)
+	}
+}
+
 // TestOffersNeverWaitOnASlowDisk proves a writer stuck in an append never
 // holds up the scan: offers keep returning, the queue keeps its bound by not
 // persisting, and the tail returns when its budget is spent.
@@ -516,45 +573,56 @@ func TestOffersNeverWaitOnASlowDisk(t *testing.T) {
 	s.Finish(time.Second)
 }
 
-// TestTailReturnsByItsBudget proves the tail waits for the writer only until
-// its budget is spent, on the store's clock, and returns at once when the
-// writer has drained.
+// TestTailReturnsByItsBudget proves the tail waits for a stuck writer exactly
+// its budget, and returns at once when the writer has drained. The stores run
+// in a synctest bubble on its fake clock, the default one, so the budget is
+// measured, not raced.
 func TestTailReturnsByItsBudget(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	budget := make(chan time.Time)
-	s, err := Open(Config{Dir: dir, Refresh: time.Hour, Now: later, After: func(time.Duration) <-chan time.Time { return budget }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	st := s.(*store)
-	release := make(chan struct{})
-	st.write = func(f *os.File, b []byte) (int, error) {
-		<-release
-		return f.Write(b)
-	}
-	s.StoreFact(measure.Fact{Path: "/tail/a/x", Lines: 1, W: witness(1)})
-	finished := make(chan struct{})
-	go func() {
-		s.Finish(time.Second)
-		close(finished)
-	}()
-	select {
-	case <-finished:
-		t.Fatal("the tail returned before its budget with the writer stuck")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(budget)
-	<-finished
-	close(release)
-	<-st.exited
+	dir, quickDir := t.TempDir(), t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		s, err := Open(Config{Dir: dir, Refresh: time.Hour, Now: later})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := s.(*store)
+		release := make(chan struct{})
+		st.write = func(f *os.File, b []byte) (int, error) {
+			<-release
+			return f.Write(b)
+		}
+		s.StoreFact(measure.Fact{Path: "/tail/a/x", Lines: 1, W: witness(1)})
+		start := time.Now()
+		finished := make(chan struct{})
+		go func() {
+			s.Finish(time.Second)
+			close(finished)
+		}()
+		time.Sleep(time.Second - time.Nanosecond)
+		synctest.Wait()
+		select {
+		case <-finished:
+			t.Fatal("the tail returned before its budget with the writer stuck")
+		default:
+		}
+		<-finished
+		if took := time.Since(start); took != time.Second {
+			t.Fatalf("the tail returned after %v, want exactly its budget of 1s", took)
+		}
+		close(release)
+		<-st.exited
 
-	quick, err := Open(Config{Dir: t.TempDir(), Refresh: time.Hour, Now: later, After: func(time.Duration) <-chan time.Time { return make(chan time.Time) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	quick.StoreFact(measure.Fact{Path: "/tail/b/x", Lines: 1, W: witness(1)})
-	quick.Finish(time.Second)
+		quick, err := Open(Config{Dir: quickDir, Refresh: time.Hour, Now: later})
+		if err != nil {
+			t.Fatal(err)
+		}
+		quick.StoreFact(measure.Fact{Path: "/tail/b/x", Lines: 1, W: witness(1)})
+		start = time.Now()
+		quick.Finish(time.Second)
+		if took := time.Since(start); took != 0 {
+			t.Fatalf("the tail of a drained writer took %v, want it at once", took)
+		}
+	})
 }
 
 // TestIdleWriterFoldsADirectorysRecords proves a shard whose directories hold

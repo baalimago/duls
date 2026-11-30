@@ -526,7 +526,7 @@ func withDefaults(opts Options) Options {
 		opts.Now = time.Now
 	}
 	if opts.Open == nil {
-		opts.Open = os.Open
+		opts.Open = scan.OpenRegular
 	}
 	return opts
 }

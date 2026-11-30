@@ -47,7 +47,8 @@ func RunInterrupted(t *testing.T, dir, watch string, args ...string) Result {
 	return Result{Code: code, Stdout: out.String(), Stderr: errOut.String()}
 }
 
-// holdsOpen polls the process's descriptors until one names a file below dir.
+// holdsOpen polls the process's descriptors until one names a regular file
+// below dir; a directory the walk lists does not count.
 func holdsOpen(pid int, dir string, limit time.Duration) bool {
 	fds := filepath.Join("/proc", strconv.Itoa(pid), "fd")
 	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
@@ -60,7 +61,11 @@ func holdsOpen(pid int, dir string, limit time.Duration) bool {
 			continue
 		}
 		for _, entry := range entries {
-			if target, err := os.Readlink(filepath.Join(fds, entry.Name())); err == nil && strings.HasPrefix(target, prefix) {
+			target, err := os.Readlink(filepath.Join(fds, entry.Name()))
+			if err != nil || !strings.HasPrefix(target, prefix) {
+				continue
+			}
+			if info, err := os.Stat(target); err == nil && info.Mode().IsRegular() {
 				return true
 			}
 		}

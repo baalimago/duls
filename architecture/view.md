@@ -68,8 +68,9 @@ view, the frame's, never draws the line. It is cut with `…` like the type line
 ([role.md](./role.md)).
 
 A row's name is its path, indented two spaces per depth. A folded row's name is
-`+N smaller`. A file row prints `-` in the files and share columns and its line
-count in the peek column.
+`+N smaller`, N counting its named entries and the root's unnamed files
+(`len(Folded) + More`, [plan.md](./plan.md)). A file row prints `-` in the
+files and share columns and its line count in the peek column.
 
 A value the run cannot prove carries a mark: `~` before a lower bound and `?`
 where the value is unknown. A file the run did not measure shows `?`; it never
@@ -89,10 +90,9 @@ counts. `--bytes` does not touch a count.
 ## The phase line
 
 The first line of the visual form names the phases this run reaches, in
-order: walk (phase 1), count (phase 2), inspect (phase 3); judge (phase 4)
-and understand (phase 5) join it when they exist. The planner is not a phase:
-it reads no file, takes no measurable time, and runs again for every frame,
-so the phase line never names it. Each phase is in one state:
+order: walk (phase 1), count (phase 2), inspect (phase 3). The planner is not
+a phase: it reads no file, takes no measurable time, and runs again for every
+frame, so the phase line never names it. Each phase is in one state:
 
 - waiting: a dim `· name`;
 - working: a cyan braille spinner, the name, and its running time;

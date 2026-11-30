@@ -6,6 +6,7 @@ package itest
 import (
 	"bytes"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 var binary string
@@ -22,31 +24,51 @@ var binary string
 // run never writes the real user's cache.
 var cacheHome string
 
-// Main builds the binary and runs the package's scenarios.
-func Main(m *testing.M) {
+// Main builds the binary and, at the same time, writes the settled trees,
+// then runs the package's scenarios; a scenario that takes a settled tree
+// waits out the rest of the store's settle window in Settled, while the
+// others run (architecture/testing.md).
+func Main(m *testing.M, trees ...Tree) {
+	os.Exit(run(m, trees))
+}
+
+func run(m *testing.M, trees []Tree) int {
+	flag.Parse()
 	dir, err := os.MkdirTemp("", "duls-itest-")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "itest: create the build directory: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer os.RemoveAll(dir)
 	if cacheHome, err = os.MkdirTemp("", "duls-itest-cache-"); err != nil {
 		fmt.Fprintf(os.Stderr, "itest: create the cache directory: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer os.RemoveAll(cacheHome)
+	written := make(chan error, 1)
+	go func() {
+		var err error
+		settledTrees, err = writeTrees(filepath.Join(dir, "trees"), trees, runs())
+		treesWritten = time.Now()
+		written <- err
+	}()
 	binary = filepath.Join(dir, "duls")
 	build := exec.Command("go", "build", "-trimpath", "-o", binary, ".")
 	build.Dir = repoRoot()
-	if out, err := build.CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "itest: build duls: %v\n%s", err, out)
-		os.Exit(1)
+	out, buildErr := build.CombinedOutput()
+	if err := <-written; err != nil {
+		fmt.Fprintf(os.Stderr, "itest: write the settled trees: %v\n", err)
+		return 1
+	}
+	if buildErr != nil {
+		fmt.Fprintf(os.Stderr, "itest: build duls: %v\n%s", buildErr, out)
+		return 1
 	}
 	if err := writeStand(filepath.Join(dir, "stand")); err != nil {
 		fmt.Fprintf(os.Stderr, "itest: write the stand-in: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
-	os.Exit(m.Run())
+	return m.Run()
 }
 
 // repoRoot is the module root above this package.

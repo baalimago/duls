@@ -31,12 +31,13 @@ func sparse(t *testing.T, ext string, size int64) string {
 // TestScenarioInterruptOnATerminalRendersThePartialView proves a real SIGINT
 // is a cut like a spent deadline: the frame is erased, the view states what is
 // held with the interrupt in its footer, and the run exits 0 with no error
-// line. The count reads 8 GiB without a deadline, so the signal, sent when the
-// first frame arrives, always lands while it runs.
+// line. The walk opens no file, and the count reads 8 GiB without a deadline,
+// so the signal, sent once duls holds a fixture file open, always lands while
+// the count runs.
 func TestScenarioInterruptOnATerminalRendersThePartialView(t *testing.T) {
 	t.Parallel()
 	root := sparse(t, ".txt", 4<<30)
-	res := itest.RunOnTTYInterrupted(t, root, 150, "-m", "0", "-t", "0", "-r", "0", root)
+	res := itest.RunOnTTYInterrupted(t, root, root, 150, "-m", "0", "-t", "0", "-r", "0", root)
 	if res.Code != 0 || res.Stderr != "" {
 		t.Fatalf("duls after SIGINT = %d, %q; want exit 0 and no error line", res.Code, res.Stderr)
 	}

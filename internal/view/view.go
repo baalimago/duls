@@ -155,7 +155,7 @@ func displayRows(v plan.View, bytes bool) []display {
 		row := display{color: entry.Color}
 		switch entry.Kind {
 		case plan.Folded:
-			row.name = fmt.Sprintf("+%s smaller", siCount(int64(len(entry.Folded))))
+			row.name = fmt.Sprintf("+%s smaller", siCount(int64(len(entry.Folded)+entry.More)))
 			row.files = mark(siCount(int64(entry.Files)), entry.Exact)
 			row.size = mark(byteSize(entry.Bytes, bytes), entry.Exact)
 			row.share = mark(percent(entry.Share, entry.Bytes), entry.Exact)

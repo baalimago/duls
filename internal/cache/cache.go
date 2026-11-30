@@ -258,12 +258,19 @@ func (s *store) Finish(budget time.Duration) {
 		case s.wake <- struct{}{}:
 		default:
 		}
+		spent := false
 		select {
 		case <-s.drained:
 		case <-deadline:
+			spent = true
 		}
 		s.queue.close()
 		close(s.stop)
+		// A timer's channel delivers once: a budget already spent returns at
+		// once, rather than wait on it again for a writer stuck in an append.
+		if spent {
+			return
+		}
 		select {
 		case <-s.exited:
 		case <-deadline:

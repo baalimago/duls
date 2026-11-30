@@ -158,7 +158,11 @@ type Planner interface {
 	//     Totals.Bytes, and is 0 when Totals.Bytes is 0. (Plan.2, I2)
 	//   - A Kind Directory row reports subtree Files and Bytes; a Kind File row
 	//     reports Files 0, its Bytes and its Lines; a Kind Folded row names the
-	//     top-level entries that got no row and sums their Files and Bytes.
+	//     top-level entries that got no row in Folded, counts in More the root's
+	//     own files the walk kept no name for (beyond its six largest
+	//     children), and sums the Files and Bytes of both, so the top-level
+	//     rows (a file row counting one file) sum to Totals.Files and
+	//     Totals.Bytes. A root with such files always has a Folded row.
 	//     (Plan.3)
 	//   - Kids holds at most 6 Items, sorted by Bytes descending then Name, and
 	//     More counts the children that did not fit. A directory item of a
@@ -256,8 +260,12 @@ func (planner) Plan(s scan.Snapshot, m Measured) View {
 		}
 		return strings.Compare(a.name, b.name)
 	})
+	// The root's files beyond the walk's largest children have no name, only
+	// a count and bytes, so they always fold (architecture/plan.md).
+	rest := t.unnamed(s.Dirs[0])
+	folding := len(groups) > Entries || rest.files > 0
 	var folded []group
-	if len(groups) > Entries {
+	if folding && len(groups) > Entries-1 {
 		groups, folded = groups[:Entries-1], groups[Entries-1:]
 	}
 	rows := make([]row, 0, Entries)
@@ -269,7 +277,7 @@ func (planner) Plan(s scan.Snapshot, m Measured) View {
 		}
 	}
 	free := Entries - len(rows)
-	if len(folded) > 0 {
+	if folding {
 		free--
 	}
 	for free > 0 {
@@ -288,8 +296,8 @@ func (planner) Plan(s scan.Snapshot, m Measured) View {
 	for _, r := range rows {
 		view.Entries = append(view.Entries, t.entry(r, s, m))
 	}
-	if len(folded) > 0 {
-		view.Entries = append(view.Entries, foldedEntry(folded, s))
+	if folding {
+		view.Entries = append(view.Entries, foldedEntry(folded, rest, s))
 	}
 	return view
 }
@@ -319,9 +327,31 @@ func (t *tree) groups(root scan.Dir) []group {
 		if kid.Dir {
 			continue
 		}
-		out = append(out, group{path: kid.Name, name: kid.Name, bytes: kid.Bytes})
+		out = append(out, group{path: kid.Name, name: kid.Name, files: 1, bytes: kid.Bytes})
 	}
 	return out
+}
+
+// unnamed is the root's own files the walk kept no name for, beyond its
+// largest children (Walk.5): the root's totals less its directories' and its
+// named files'. Their files and bytes are all that is known of them.
+func (t *tree) unnamed(root scan.Dir) group {
+	rest := group{files: root.Files, bytes: root.Bytes}
+	for _, path := range t.kids[""] {
+		rest.files -= t.dirs[path].Files
+		rest.bytes -= t.dirs[path].Bytes
+	}
+	for _, kid := range root.Kids {
+		if !kid.Dir {
+			rest.files--
+			rest.bytes -= kid.Bytes
+		}
+	}
+	if rest.files <= 0 {
+		return group{}
+	}
+	rest.bytes = max(rest.bytes, 0)
+	return rest
 }
 
 func (t *tree) promote(rows []row, listed map[string]bool) (int, scan.Dir, bool) {
@@ -503,8 +533,11 @@ func exactPath(s scan.Snapshot, path string) bool {
 	return true
 }
 
-func foldedEntry(groups []group, s scan.Snapshot) Entry {
-	e := Entry{Kind: Folded, Exact: true, Lines: -1}
+// foldedEntry is the row of the top-level entries that got no row: the
+// named ones in Folded, and in More the root's unnamed files, whose files
+// and bytes it adds, so the top-level rows sum to the totals.
+func foldedEntry(groups []group, rest group, s scan.Snapshot) Entry {
+	e := Entry{Kind: Folded, Exact: true, Lines: -1, More: rest.files}
 	for _, g := range groups {
 		e.Folded = append(e.Folded, g.name)
 		e.Files += g.files
@@ -512,6 +545,11 @@ func foldedEntry(groups []group, s scan.Snapshot) Entry {
 		if !exactPath(s, g.path) {
 			e.Exact = false
 		}
+	}
+	e.Files += rest.files
+	e.Bytes += rest.bytes
+	if rest.files > 0 && !exactPath(s, "") {
+		e.Exact = false
 	}
 	e.Share = Share(e.Bytes, s.Bytes)
 	return e

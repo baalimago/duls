@@ -116,9 +116,23 @@ func encodeRecords(dir string, written time.Time, names []string, entries map[st
 		out = append(out, record...)
 		body, count = body[:0], 0
 	}
+	// A record is its head, the entry count and the entries; no record may
+	// pass recordCap, which the reader takes for a torn tail
+	// (architecture/cache.md).
+	room := recordCap - len(head()) - binary.MaxVarintLen64
 	for _, name := range names {
 		item := appendEntry(nil, name, entries[name])
-		if count > 0 && frameHead+len(dir)+24+len(body)+len(item) > recordCap {
+		if len(item) > room {
+			// A note whose links alone pass the cap keeps its line count and
+			// sum and loses what reading it proved, a miss; an entry still
+			// too large is not stored.
+			lean := *entries[name]
+			lean.facts.Read = false
+			if item = appendEntry(nil, name, &lean); len(item) > room {
+				continue
+			}
+		}
+		if count > 0 && len(body)+len(item) > room {
 			flush()
 		}
 		body = append(body, item...)

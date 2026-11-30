@@ -9,12 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/baalimago/duls/internal/measure"
@@ -418,37 +418,60 @@ func TestNamedCells(t *testing.T) {
 	}
 }
 
+// TestCountJoinsWorkers proves every worker has exited when the count
+// returns: finished, cut by a deadline mid-read, and interrupted mid-read.
+// Each count runs in its own synctest bubble, which fails a count that leaves
+// a goroutine behind. The cut lands mid-read through the Open seam: the 2 GiB
+// file opens after an hour of fake time, by which the deadline or interrupt
+// has fired and its cancellation has reached the count's own context, so the
+// count stops at its first chunk.
 func TestCountJoinsWorkers(t *testing.T) {
-	baseline := runtime.NumGoroutine()
 	root := t.TempDir()
 	write(t, root, "a", 3)
 	write(t, root, "b", 3)
 	plan := planFor(t, root)
-	if _, err := measure.New().Count(context.Background(), plan, measure.Options{Workers: 4}); err != nil {
-		t.Fatal(err)
-	}
-	waitForGoroutines(t, baseline)
+	synctest.Test(t, func(t *testing.T) {
+		if _, err := measure.New().Count(t.Context(), plan, measure.Options{Workers: 4}); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	big := t.TempDir()
+	write(t, big, "small", 3)
 	write(t, big, "big/huge", 0)
 	if err := os.Truncate(filepath.Join(big, "big", "huge"), 2<<30); err != nil {
 		t.Fatal(err)
 	}
 	bigPlan := planFor(t, big)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
-	defer cancel()
-	if _, err := measure.New().Count(ctx, bigPlan, measure.Options{Workers: 4}); err != nil {
-		t.Fatal(err)
+	for _, tt := range []struct {
+		name string
+		stop scan.Stop
+		ctx  func(context.Context) (context.Context, context.CancelFunc)
+	}{
+		{"deadline", scan.StopDeadline, func(parent context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(parent, 2*time.Millisecond)
+		}},
+		{"interrupt", scan.StopInterrupt, func(parent context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(parent)
+			time.AfterFunc(time.Millisecond, cancel)
+			return ctx, cancel
+		}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := tt.ctx(t.Context())
+			defer cancel()
+			open := func(path string) (*os.File, error) {
+				if filepath.Base(path) == "huge" {
+					time.Sleep(time.Hour)
+				}
+				return scan.OpenRegular(path)
+			}
+			result, err := measure.New().Count(ctx, bigPlan, measure.Options{Workers: 4, Open: open})
+			if err != nil || result.Stopped != tt.stop || result.Measured != 1 {
+				t.Fatalf("%s: Count = %+v, %v; want the huge file cut mid-read by %v and the small one kept", tt.name, result, err, tt.stop)
+			}
+		})
 	}
-	waitForGoroutines(t, baseline)
-
-	ctx, cancel = context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(time.Millisecond)
-		cancel()
-	}()
-	_, _ = measure.New().Count(ctx, bigPlan, measure.Options{Workers: 4})
-	waitForGoroutines(t, baseline)
 }
 
 func TestLinesAtChunkEdges(t *testing.T) {
@@ -494,13 +517,13 @@ func TestInterruptBeforeTheDeadlineAndFirstErrorWins(t *testing.T) {
 		t.Fatalf("Count = %+v, %v; want the interrupt named, not the unspent deadline", result, err)
 	}
 
-	baseline := runtime.NumGoroutine()
 	open := func(string) (*os.File, error) { return nil, fmt.Errorf("boom: %w", fs.ErrInvalid) }
-	_, err = measure.New().Count(context.Background(), plan, measure.Options{Workers: 2, Open: open})
-	if err == nil {
-		t.Fatal("a worker failure is not an error")
-	}
-	waitForGoroutines(t, baseline)
+	// The bubble fails a count that leaves a worker behind after a failure.
+	synctest.Test(t, func(t *testing.T) {
+		if _, err := measure.New().Count(t.Context(), plan, measure.Options{Workers: 2, Open: open}); err == nil {
+			t.Fatal("a worker failure is not an error")
+		}
+	})
 }
 
 func TestCachedFactSkipsOpen(t *testing.T) {
@@ -670,18 +693,6 @@ func planFor(t *testing.T, root string) measure.Plan {
 		t.Fatal(err)
 	}
 	return measure.Plan{Root: snap.Root, Dirs: snap.Dirs}
-}
-
-func waitForGoroutines(t *testing.T, baseline int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if runtime.NumGoroutine() <= baseline {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("goroutines = %d, want at most the baseline %d", runtime.NumGoroutine(), baseline)
 }
 
 type openLog struct {

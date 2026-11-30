@@ -7,7 +7,7 @@ say, it ranks by mtime, or by size when the mtimes do not spread. Why git was
 or was not used is a stated fact.
 
 Read this when: changing the git invocation, what counts as activity, the
-fallback, the anchors, the pool for phase 4 (judge), or the `inspect.activity` key.
+fallback, the anchors, or the `inspect.activity` key.
 
 ## Key files
 
@@ -15,7 +15,7 @@ fallback, the anchors, the pool for phase 4 (judge), or the `inspect.activity` k
 |------|---------|
 | `internal/activity/git.go` | `Read`, `Log`, `Options`, `Window`, `MassFiles`, `Cap`, `safety`, `run`, `cutOf`, `environ`: rev-parse, then the log streamed through the parser, under the run's context and git's own cap. |
 | `internal/activity/parse.go` | `parse`, `mark`, `numstat`, `history`, `touch`, `keep`: the `-z` numstat parser, the commit mark, the bot and mass-commit rules. |
-| `internal/activity/activity.go` | `Rank`, `Result`, `Ranked`, `Status`, `Source`, `TopFiles`, `TopAnchors`, `PoolFiles`, `SharedMtime`, `anchor`, `rootAnchors`, `docsDirs`: the ranking at the join. |
+| `internal/activity/activity.go` | `Rank`, `Result`, `Ranked`, `Status`, `Source`, `TopFiles`, `TopAnchors`, `SharedMtime`, `anchor`, `rootAnchors`, `docsDirs`: the ranking at the join. |
 | `internal/inspect/inspect.go` | `File`, `Result.Files`: the listed files the ranking reads, with each Go test's source. |
 | `internal/app/run.go` | `content`: starts `inspect.Inspect` and `activity.Read` with `wg.Go`, joins both, then calls `activity.Rank`. |
 | `internal/agent/activity.go` | `Activity`, `ActiveFile`, `active`: the `inspect.activity` key. |
@@ -167,9 +167,7 @@ They are listed in that rank, then by path. A README in a subdirectory, a
 fixture's README and a nested `go.mod` are not anchors.
 
 **Bounds.** A result lists `TopFiles` (8) ranked files and `TopAnchors` (8)
-anchors, with `TopMore` and `AnchorsMore` for the rest. The pool for phase 4,
-the first `PoolFiles` (200) ranked files plus every anchor, stays in
-`Result.Pool` and never enters the document.
+anchors, with `TopMore` and `AnchorsMore` for the rest.
 
 **Failures are facts.** No git outcome is an error line or an exit code:
 `absent`, `not-a-repo`, `shallow`, `failed` and `cut` each fall back and say

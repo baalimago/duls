@@ -109,7 +109,10 @@ type FileEntry struct {
 	Lines *int64 `json:"lines"`
 }
 
-// FoldedEntry is the row of the top-level entries that got no row of their own.
+// FoldedEntry is the row of the top-level entries that got no row of their
+// own: the named ones in Names, and in More the root's own files the walk
+// kept no name for. Files and Bytes cover both, so the top-level entries sum
+// to the totals.
 type FoldedEntry struct {
 	Name  string   `json:"name"`
 	Kind  string   `json:"kind"`
@@ -118,6 +121,7 @@ type FoldedEntry struct {
 	Share int      `json:"share"`
 	Exact bool     `json:"exact"`
 	Names []string `json:"names"`
+	More  int      `json:"more"`
 }
 
 // Child is one child of a directory row. Files is set for a directory and null
@@ -330,8 +334,8 @@ func row(e plan.Entry) (any, error) {
 			names = []string{}
 		}
 		return FoldedEntry{
-			Name: foldedName(len(e.Folded)), Kind: kindFolded, Files: e.Files, Bytes: e.Bytes,
-			Share: e.Share, Exact: e.Exact, Names: names,
+			Name: foldedName(len(e.Folded) + e.More), Kind: kindFolded, Files: e.Files, Bytes: e.Bytes,
+			Share: e.Share, Exact: e.Exact, Names: names, More: e.More,
 		}, nil
 	default:
 		return nil, fmt.Errorf("agent: encode: entry %q has no kind: %d", e.Name, e.Kind)

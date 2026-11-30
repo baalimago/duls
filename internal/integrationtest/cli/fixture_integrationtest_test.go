@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 // write writes a fixture file of lines LF-terminated lines.
@@ -29,16 +28,23 @@ func writeRaw(t *testing.T, root, name, content string) {
 	}
 }
 
-// fixture is the six-file tree the outline scenarios expect.
+// outlineFiles is the six-file tree the outline scenarios expect, by path.
+var outlineFiles = map[string]string{
+	"README.md":     strings.Repeat("line\n", 20),
+	"meetings/a.md": strings.Repeat("line\n", 10),
+	"meetings/b.md": strings.Repeat("line\n", 10),
+	"meetings/c.md": strings.Repeat("line\n", 10),
+	"people/ana.md": strings.Repeat("line\n", 17),
+	"people/ben.md": strings.Repeat("line\n", 17),
+}
+
+// fixture is the outline tree in a fresh directory.
 func fixture(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	write(t, root, "README.md", 20)
-	write(t, root, "meetings/a.md", 10)
-	write(t, root, "meetings/b.md", 10)
-	write(t, root, "meetings/c.md", 10)
-	write(t, root, "people/ana.md", 17)
-	write(t, root, "people/ben.md", 17)
+	for name, body := range outlineFiles {
+		writeRaw(t, root, name, body)
+	}
 	return root
 }
 
@@ -89,18 +95,6 @@ func nest(t *testing.T, dirs, sub, files int) string {
 func cacheRoot(t *testing.T) string {
 	t.Helper()
 	return filepath.Join(t.TempDir(), "cache")
-}
-
-// settle is the fact settle window: a witness younger than this is never
-// stored (README D27).
-const settle = 2100 * time.Millisecond
-
-// settled waits until every file of a fresh fixture can be stored, and returns
-// the fixture.
-func settled(t *testing.T, root string) string {
-	t.Helper()
-	time.Sleep(settle)
-	return root
 }
 
 // storeFiles lists the regular files under dir, and is empty when dir does not

@@ -71,8 +71,6 @@ const (
 	TopFiles = 8
 	// TopAnchors is the most anchors a result lists.
 	TopAnchors = 8
-	// PoolFiles is the most ranked files the pool holds.
-	PoolFiles = 200
 	// SharedMtime is the share of files, in percent, above which one mtime
 	// second means the mtimes do not spread: a fresh clone, copy or unzip.
 	SharedMtime = 50
@@ -92,8 +90,7 @@ type Ranked struct {
 }
 
 // Result is the ranking: its source, what became of git, the commits git kept
-// and skipped, the top files and anchors with how many more, and the pool, the
-// first PoolFiles ranked files and every anchor, which the document leaves out.
+// and skipped, and the top files and anchors with how many more.
 type Result struct {
 	Source      Source
 	Git         Status
@@ -105,7 +102,6 @@ type Result struct {
 	TopMore     int
 	Anchors     []string
 	AnchorsMore int
-	Pool        []string
 }
 
 // Rank ranks the files phase 3 listed by what log proved, or by mtime or size
@@ -149,14 +145,6 @@ func Rank(log Log, files []inspect.File) Result {
 	anchors := anchorsOf(byRel)
 	r.AnchorsMore = max(0, len(anchors)-TopAnchors)
 	r.Anchors = anchors[:min(len(anchors), TopAnchors)]
-	for _, e := range ranked[:min(len(ranked), PoolFiles)] {
-		r.Pool = append(r.Pool, e.Path)
-	}
-	for _, a := range anchors {
-		if !slices.Contains(r.Pool, a) {
-			r.Pool = append(r.Pool, a)
-		}
-	}
 	return r
 }
 

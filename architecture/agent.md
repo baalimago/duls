@@ -28,7 +28,7 @@ app.Run
   form == tui.Agent ?
     content(ctx, snapshot, planned)      phase 3, when phases 1 and 2 finished
     writeAgent(out, store, root, req.Timeout, planned, facts)
-      agent.Encode(Request{Root, Limit, View, Inspect})
+      agent.Encode(Request{Root, Limit, View, Inspect, Activity})
       out.Write(document + "\n")
       store.Finish(storeTail)
     return
@@ -80,7 +80,11 @@ A directory row states its subtree's `files`, `bytes` and `share`, its
 `children` (at most six) and `more`, the children that did not fit. A file row
 states its own `bytes` and `lines`. A folded row states the summed `files`,
 `bytes` and `share` of the top-level entries that got no row, their `names` in
-byte order, and a `name` of the form `+N smaller`. Every row carries `exact`,
+byte order, `more`, the root's own files the walk kept no name for (beyond
+its six largest children), which its `files` and `bytes` include, and a
+`name` of the form `+N smaller`, N being the names plus `more`. The top-level
+entries therefore sum to `totals.files` and `totals.bytes`, a file entry
+standing for one file. Every row carries `exact`,
 which is false when its `bytes` is a lower bound.
 
 A child states `name` and `kind`. A directory child states `files`, a null
@@ -197,7 +201,8 @@ layout it did not ask for.
 ## Gotchas
 
 - The folded row has no name in the plan: `plan.Entry.Name` is empty and
-  `Folded` holds the names. The encoder composes `+N smaller` from the count.
+  `Folded` holds the names and `More` the unnamed files. The encoder
+  composes `+N smaller` from both.
 - `share` is the planner's rounded percentage of `totals.bytes`, so the shares
   of the rows need not add up to 100.
 - A run that reused stored line counts states `reused` and still reports

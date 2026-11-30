@@ -20,7 +20,7 @@ facts.
 | `internal/cache/priority_linux.go`, `priority_other.go` | `lowerPriority`: the writer's thread gets the idle I/O class and nice 19 on Linux. |
 | `internal/measure/measure.go` | `Measured`, `HeldLines`, `Fact`: the count's seam. |
 | `internal/inspect/inspect.go` | `Remembered`, `HeldFacts`, `FileFact`, `FileFacts`: phase 3's seam; `orchestrator.reuse` and `remember`. |
-| `internal/app/options.go` | `Options.cacheDir`: `$XDG_CACHE_HOME`, or `$HOME/.cache`, then `duls/v2`. |
+| `internal/app/options.go` | `Options.cacheDir`: `$XDG_CACHE_HOME`, or `$HOME/.cache`, then `duls/v1`. |
 | `internal/app/run.go` | `openStore`, which turns a store failure into a disabled store; `storeSkip`; `storeTail`, the one-second tail after the answer. |
 
 ## What is stored
@@ -54,7 +54,7 @@ every directory it reports.
 ## Layout
 
 ```text
-$XDG_CACHE_HOME/duls/v2/shard-000.log … shard-255.log
+$XDG_CACHE_HOME/duls/v1/log-000.log … log-255.log
 ```
 
 A directory's records live in shard `crc32c(directory path) mod 256`, so the
@@ -72,7 +72,11 @@ oldest fact in it, so a fact may expire sooner, never later. A record with no
 entry is a touch: the directory was reused at that time. A directory's
 recency is the newest of its writes and touches. No record
 exceeds 64 KiB (`recordCap`, 16 blocks): a directory of 20 000 files is split
-into several records, so no directory can blow a shard's budget. A later
+into several records, so no directory can blow a shard's budget, and the
+writer never frames more, which the reader would take for a torn tail: a
+note whose relative links alone pass the cap keeps its line count and sum and
+loses what reading it proved, a miss, and an entry still too large is not
+stored. A later
 record of the same directory adds to it: per file, the same witness keeps
 every fact either record holds, newer winning, and another witness replaces
 the entry, since only the newer facts are true of the file as it is.
@@ -145,7 +149,10 @@ same run answers in 1.5 s, because the count and phase 3 reuse every fact.
 **The tail.** The answer prints first. Then `Finish` gives the writer at most
 one second (`storeTail`) to append what is still queued, and the process
 exits. A batch that would take its shard past 1 MiB is skipped in the tail,
-since the tail never compacts: those facts are not cached. This holds for every end: a finished run, a spent deadline, and an
+since the tail never compacts: those facts are not cached. A budget spent
+before the writer drained returns at once, even when the writer is stuck in
+an append: the tail never waits on its one-shot budget timer twice. This
+holds for every end: a finished run, a spent deadline, and an
 interrupt; a second Ctrl-C still kills the process at once
 ([cli.md](./cli.md)). What is not written in the tail is not cached. The tail
 never compacts.
@@ -217,7 +224,14 @@ directory, or equal to it, disables the store.
 - `cache reused` in the footer counts the count's reused line counts; phase
   3's reuse shows only as speed.
 - `io errors`, unknown and vanished files store nothing.
-- The old `duls/v1` store is never read; it can be deleted.
+- Nothing is versioned before the first release: the store's directory
+  moves only at a release, and `recordVersion` stays 1 while the format
+  changes in development. A stale record is a miss, or the store is deleted
+  by hand.
+- The store shares `duls/v1` with release v0.1.1, whose store writes
+  `shard-NNN.bin` and `tmp-*` files and, past 32 MiB, prunes every `shard-*`
+  file. This store's files are `log-NNN.log`, and its compaction's temporary
+  files `log-tmp-*`: neither version names, opens or removes the other's.
 - Compaction judges expiry by this run's `--refresh`: a run with a short
   window drops the older facts of the shards it compacts.
 - Deleting the store changes speed and the footer's `cache reused` token,

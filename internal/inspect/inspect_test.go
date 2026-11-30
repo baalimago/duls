@@ -14,12 +14,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/baalimago/duls/internal/inspect"
@@ -54,39 +54,18 @@ func walked(t *testing.T, root string, opts scan.WalkOptions) inspect.Plan {
 	return inspect.Plan{Root: snap.Root, Dirs: snap.Dirs}
 }
 
-// afterTick waits until the filesystem's clock has passed every timestamp
-// under root, so a change the test makes next moves its directory's witness:
-// a change inside the same coarse tick is invisible to it
-// (architecture/inspect.md).
-func afterTick(t *testing.T, root string) {
+// changed marks each directory changed since the walk: its mtime is set an
+// hour ahead, so its witness differs from the walk's even when the change the
+// test made landed in the filesystem clock's tick the walk saw, which the
+// witness cannot tell apart (architecture/inspect.md).
+func changed(t *testing.T, dirs ...string) {
 	t.Helper()
-	var stamp time.Time
-	err := filepath.WalkDir(root, func(p string, _ fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		info, err := os.Lstat(p)
-		if err != nil {
-			return err
-		}
-		if info.ModTime().After(stamp) {
-			stamp = info.ModTime()
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	probe := filepath.Join(t.TempDir(), "probe")
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		if err := os.WriteFile(probe, nil, 0o644); err != nil {
+	ahead := time.Now().Add(time.Hour)
+	for _, dir := range dirs {
+		if err := os.Chtimes(dir, ahead, ahead); err != nil {
 			t.Fatal(err)
 		}
-		if info, err := os.Stat(probe); err == nil && info.ModTime().After(stamp) {
-			return
-		}
 	}
-	t.Fatal("the filesystem clock did not move in 5s")
 }
 
 func run(t *testing.T, root string, opts inspect.Options) inspect.Result {
@@ -535,10 +514,13 @@ func TestInspectInterruptIsACut(t *testing.T) {
 }
 
 // TestInspectJoinsItsGoroutines proves every goroutine the pass starts has
-// exited when it returns: finished, cut by a deadline, and interrupted
-// mid-read.
+// exited when it returns: finished, cut by a deadline mid-read, and
+// interrupted mid-read. Each pass runs in its own synctest bubble, which fails
+// a pass that leaves a goroutine behind. The cut lands mid-read through the
+// Open seam: each 256 MiB file opens after an hour of fake time, by which the
+// deadline or interrupt has fired and its cancellation has reached the pass's
+// own context, so the pass stops at its first chunk.
 func TestInspectJoinsItsGoroutines(t *testing.T) {
-	baseline := runtime.NumGoroutine()
 	root := t.TempDir()
 	for _, name := range []string{"a.bin", "b.bin"} {
 		path := filepath.Join(root, name)
@@ -550,37 +532,38 @@ func TestInspectJoinsItsGoroutines(t *testing.T) {
 		}
 	}
 	plan := walked(t, root, scan.WalkOptions{})
-	small := tree(t, map[string]string{"a.md": "a", "b/c.md": "c"})
-	if got := inspect.New().Inspect(context.Background(), walked(t, small, scan.WalkOptions{}), inspect.Options{Workers: 4}); got.Inspected != 2 {
-		t.Fatalf("Inspect = %+v, want both files", got)
-	}
-	waitForGoroutines(t, baseline)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	if got := inspect.New().Inspect(ctx, plan, inspect.Options{Workers: 4}); got.Stopped != scan.StopDeadline {
-		t.Fatalf("Inspect = %+v; want a cut pass", got)
-	}
-	waitForGoroutines(t, baseline)
-
-	ctx, cancel = context.WithCancel(context.Background())
-	time.AfterFunc(20*time.Millisecond, cancel)
-	if got := inspect.New().Inspect(ctx, plan, inspect.Options{Workers: 4}); got.Stopped != scan.StopInterrupt {
-		t.Fatalf("Inspect = %+v; want a pass cut by the interrupt", got)
-	}
-	waitForGoroutines(t, baseline)
-}
-
-func waitForGoroutines(t *testing.T, baseline int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if runtime.NumGoroutine() <= baseline {
-			return
+	small := walked(t, tree(t, map[string]string{"a.md": "a", "b/c.md": "c"}), scan.WalkOptions{})
+	synctest.Test(t, func(t *testing.T) {
+		if got := inspect.New().Inspect(t.Context(), small, inspect.Options{Workers: 4}); got.Inspected != 2 {
+			t.Fatalf("Inspect = %+v, want both files", got)
 		}
-		time.Sleep(time.Millisecond)
+	})
+	for _, tt := range []struct {
+		name string
+		stop scan.Stop
+		ctx  func(context.Context) (context.Context, context.CancelFunc)
+	}{
+		{"deadline", scan.StopDeadline, func(parent context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(parent, 20*time.Millisecond)
+		}},
+		{"interrupt", scan.StopInterrupt, func(parent context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(parent)
+			time.AfterFunc(20*time.Millisecond, cancel)
+			return ctx, cancel
+		}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := tt.ctx(t.Context())
+			defer cancel()
+			open := func(path string) (*os.File, error) {
+				time.Sleep(time.Hour)
+				return scan.OpenRegular(path)
+			}
+			if got := inspect.New().Inspect(ctx, plan, inspect.Options{Workers: 4, Open: open}); got.Stopped != tt.stop {
+				t.Fatalf("%s: Inspect = %+v; want a pass cut mid-read by %v", tt.name, got, tt.stop)
+			}
+		})
 	}
-	t.Fatalf("goroutines = %d, want at most the baseline %d", runtime.NumGoroutine(), baseline)
 }
 
 // TestInspectDuplicatesAcrossKinds proves groups go by wasted bytes, a note
@@ -650,7 +633,6 @@ func TestInspectStaysInsideTheRoot(t *testing.T) {
 	} {
 		root := tree(t, map[string]string{"sub/deep/a.txt": "inside\n", "b.txt": "x"})
 		plan := walked(t, root, scan.WalkOptions{})
-		afterTick(t, root)
 		sub := filepath.Join(root, "sub")
 		if err := os.RemoveAll(sub); err != nil {
 			t.Fatal(err)
@@ -658,6 +640,7 @@ func TestInspectStaysInsideTheRoot(t *testing.T) {
 		if err := swap(sub); err != nil {
 			t.Fatal(err)
 		}
+		changed(t, root)
 		got := inspect.New().Inspect(context.Background(), plan, inspect.Options{Workers: 2})
 		// The root changed too, so it is skipped with sub and sub/deep.
 		if got.Inspected != 0 || got.SkippedDirs != 3 || len(got.Kinds) != 0 || got.Stopped != scan.StopNone {
@@ -673,10 +656,10 @@ func TestInspectOnlyReadsWhatTheWalkCounted(t *testing.T) {
 	t.Parallel()
 	root := tree(t, map[string]string{"kept/a.txt": "one\n", "late/b.txt": "two\n"})
 	plan := walked(t, root, scan.WalkOptions{})
-	afterTick(t, root)
 	if err := os.WriteFile(filepath.Join(root, "late", "new.txt"), []byte("two words\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	changed(t, filepath.Join(root, "late"))
 	got := inspect.New().Inspect(context.Background(), plan, inspect.Options{Workers: 2})
 	if got.Inspected != 1 || got.SkippedDirs != 1 || got.Duplicates.Exact {
 		t.Fatalf("result = %+v, want kept/a.txt alone, late skipped, inexact duplicates", got)

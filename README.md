@@ -134,11 +134,15 @@ for the complete list.
 | `-bytes`          | off     | Exact byte counts instead of SI units; visual view only.            |
 | `-r`, `--refresh` | `168h`  | How long a stored fact stays trusted (7 days); `0` disables the cache. |
 
-The cache lives in `$XDG_CACHE_HOME/duls/v2` (or `~/.cache/duls/v2`): 256
+The cache lives in `$XDG_CACHE_HOME/duls/v1` (or `~/.cache/duls/v1`): 256
 shards of at most 1 MiB, so at most 256 MiB, enough for about 3.8 million
 files; a shard over its cap evicts its least recently used directories down
 to 7/8. A writer appends what each run proves while it works, and after the
-answer the run waits at most 1 s for it to finish.
+answer the run waits at most 1 s for it to finish. Its files are
+`log-NNN.log`, so it shares `duls/v1` with release v0.1.1's `shard-NNN.bin`
+files without touching them. The cache's directory moves only at a
+release; during development a stale record is a miss. A relative
+`XDG_CACHE_HOME` is ignored, as the XDG spec says.
 
 ## Development
 

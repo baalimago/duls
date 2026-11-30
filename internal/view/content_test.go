@@ -154,7 +154,7 @@ func TestPhaseLineStates(t *testing.T) {
 		{Name: "walk", State: view.Done, Elapsed: 400 * time.Millisecond},
 		{Name: "count", State: view.Done, Elapsed: 1100 * time.Millisecond, Flash: true},
 		{Name: "inspect", State: view.Working, Elapsed: 3200 * time.Millisecond},
-		{Name: "judge", State: view.Waiting},
+		{Name: "extra", State: view.Waiting},
 	}
 	styled := view.New().PhaseLine(phases, 4, view.Options{Width: 150, Style: tui.New(tui.TrueColor)})
 	if !strings.Contains(styled, "\x1b[1m") || !strings.Contains(styled, "\x1b[38;2;80;200;230m⠼") {
@@ -164,9 +164,9 @@ func TestPhaseLineStates(t *testing.T) {
 		width int
 		want  string
 	}{
-		{150, "  ✓ walk 0.4s   ✓ count 1.1s   ⠼ inspect 3.2s   · judge"},
-		{54, "  ✓ walk 0.4s  ✓ count 1.1s  ⠼ inspect 3.2s  · judge"},
-		{40, "  ✓ walk ✓ count ⠼ inspect 3.2s · judge"},
+		{150, "  ✓ walk 0.4s   ✓ count 1.1s   ⠼ inspect 3.2s   · extra"},
+		{54, "  ✓ walk 0.4s  ✓ count 1.1s  ⠼ inspect 3.2s  · extra"},
+		{40, "  ✓ walk ✓ count ⠼ inspect 3.2s · extra"},
 	} {
 		if got := stripANSI(view.New().PhaseLine(phases, 4, view.Options{Width: tt.width})); got != tt.want {
 			t.Errorf("width %d: %q, want %q", tt.width, got, tt.want)
@@ -176,9 +176,9 @@ func TestPhaseLineStates(t *testing.T) {
 		{Name: "walk", State: view.Cut, Elapsed: 2 * time.Second, Cause: scan.StopDeadline, Limit: 2 * time.Second},
 		{Name: "count", State: view.Cut, Elapsed: 0, Cause: scan.StopInterrupt},
 		{Name: "inspect", State: view.Cut, Elapsed: time.Second, Cause: scan.StopDeadline},
-		{Name: "judge", State: view.Skipped},
+		{Name: "extra", State: view.Skipped},
 	}
-	want := "  ◐ walk 2.0s · limit 2s   ◐ count <0.1s · interrupt   ◐ inspect 1.0s · deadline   – judge"
+	want := "  ◐ walk 2.0s · limit 2s   ◐ count <0.1s · interrupt   ◐ inspect 1.0s · deadline   – extra"
 	if got := stripANSI(view.New().PhaseLine(cut, 0, view.Options{Width: 150})); got != want {
 		t.Errorf("cut = %q, want %q", got, want)
 	}

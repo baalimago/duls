@@ -148,7 +148,8 @@ duls/
 |   |-- view/                Renderer, Lines, PhaseLine, Sections, Options
 |   `-- integrationtest/
 |       |-- itest/           the black-box toolkit: build once, run, PTY,
-|       |                    interrupt runners, the stand-in for git
+|       |                    interrupt runners, the stand-in for git,
+|       |                    the settled trees
 |       `-- cli/             the behavioral scenarios
 |-- architecture/            one doc per concern; index in README.md
 |-- img/                     the demo recording: tape, setup, fixture notebook, gif
@@ -276,6 +277,10 @@ never into a scenario file that another package would have to import.
 **Error wrapping.** `fmt.Errorf("package: what failed: %w", err)`. The package
 name leads, and the operation follows. Wrap the cause with `%w`, not `%v`, so
 callers can use `errors.Is`.
+
+**Nothing is versioned before the first release.** The store stays
+`duls/v1`, and a format change during development bumps no number. A stale
+store is a miss, or is deleted by hand.
 
 **Invariants that a change must not break.** These come from the accepted
 architecture, and a change that touches one updates the matching doc under
@@ -456,6 +461,11 @@ baseline; do not substitute `@latest`.
 
 There is **one** Go test command. No target, build tag, environment variable,
 or flag runs a subset of the suite.
+
+In-process async tests run in a `testing/synctest` bubble with fake time and
+no real sleep; a test that runs a real process waits on an observable event
+(an open fd, a byte), and any poll is at most 100 ms
+(architecture/testing.md).
 
 | Tool        | Command                                                        |
 | ----------- | -------------------------------------------------------------- |

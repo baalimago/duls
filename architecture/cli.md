@@ -126,8 +126,10 @@ a colour terminal gets the visual view. The form never changes the exit code.
 agent document) and `COLORTERM` (`truecolor` or `24bit` selects the 24-bit
 palette of the visual form). `XDG_CACHE_HOME` selects the store root, with
 `$HOME/.cache` as the fallback; with neither set, or with an unusable path,
-the run has no store and still succeeds. `Options.Env` is the process
-environment in the released binary; tests inject their own.
+the run has no store and still succeeds. A relative `XDG_CACHE_HOME` is
+ignored as unset, as the XDG base directory spec says: it would otherwise name
+a directory of the scanned tree. `Options.Env` is the process environment in
+the released binary; tests inject their own.
 
 **Exit codes.** 0 for a printed view, including a declared partial view, and
 for help and version. 1 for a flag error, more than one path, a missing or
