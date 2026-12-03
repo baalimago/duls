@@ -62,62 +62,6 @@ stands out. The report draws live while the run works and prints whole at the
 end; a terminal too short for it shows the phase line, the strip and the
 totals until then.
 
-## What it counts
-
-duls stays on the filesystem of the directory it inspects. A mount below it,
-such as `/proc`, `/sys`, `/run`, a tmpfs `/tmp` or a second disk, is not
-entered: its entries belong to that filesystem, so every total above it is a
-lower bound and the footer counts it as `other filesystems N`. That keeps a
-virtual file's apparent size out of the view: `/proc/kcore` reports 128 TiB
-and stores nothing.
-
-Sizes are apparent bytes, the size the filesystem reports for a file, so they
-compare with `du --apparent-size -x`. `--exclude` takes ncdu's patterns: a glob
-tested against the absolute path and every suffix after a `/`, so
-`--exclude node_modules` leaves out every directory of that name. The footer
-counts what it left out, and the totals stay exact. Hidden entries are left out unless
-`--all` is set and `du` counts them, so pass `-a` to compare like for like; on
-a developer machine `.git`, `.cache` and `.local` are most of the tree. A line
-count comes from a second pass over the files the view can show, bounded by
-`-t`.
-
-The `lines` line splits the counted lines by the role each file plays:
-`lines  40% source · 30% test · 15% docs · 8% config · 4% generated · 3% vendored`.
-A role comes from the path alone, never the content: `vendor/` and
-`node_modules/` are vendored, lockfiles and `*.pb.go` are generated, `*_test.go`,
-`*.test.ts`, `test_*.py` and anything under `tests/` or `__tests__/` are tests,
-and so on. A role the run could not count prints `? <role>`. The JSON document
-carries each role's file count and proven lines under `roles`; they are exact
-when `totals.linesExact` is true. [architecture/role.md](architecture/role.md)
-lists every rule.
-
-After the count, inside the same `-t` deadline, duls reads file content and
-states measured facts only. The JSON document carries them under `inspect`.
-Each file gets a kind from its content (image, video, audio, document,
-archive, code, text, other), with image dimensions, zip entries, words,
-markdown links, broken links and open tasks, Go packages without a test, and
-exact duplicates by sha256 (hard links count once), plus a `notes` list of
-what stands out, and `activity`: the files recent commits changed most, from
-a read-only `git log` that never runs a program the repository configures, or
-the newest or largest files when git cannot say, and why. It is a bounded
-summary, a few kilobytes at any tree size:
-each list holds its largest items and counts the rest. A file it cannot read
-is counted, never a failure. `accounting.stopped` names `inspect` when the
-deadline cut it.
-[architecture/inspect.md](architecture/inspect.md) has the rules.
-
-Ctrl-C stops a run the way a spent deadline does: duls prints what it holds,
-the footer says `partial: <phase> interrupt` (`"cause":"interrupt"` in the
-JSON), and it exits 0. A second Ctrl-C quits at once.
-
-`df` answers a different question: it counts the blocks the whole device
-allocates, including what no walk can reach. That is directories this user may
-not read, mounts the walk leaves, the filesystem's own tables, and space no
-name holds any more. When a run cannot reach the whole tree it states the
-device beside its own totals, so the difference is visible instead of missing:
-`filesystem 281.0 GB used of 501.8 GB`. duls prints SI bytes, so this figure is
-about 7 % larger than `df -h`'s GiB column.
-
 ## Flags
 
 The flags that change what duls shows or how long it takes. Run `duls -h`
@@ -133,16 +77,6 @@ for the complete list.
 | `--all-types`     | off     | Disable the extension deny-list when counting lines.                |
 | `-bytes`          | off     | Exact byte counts instead of SI units; visual view only.            |
 | `-r`, `--refresh` | `168h`  | How long a stored fact stays trusted (7 days); `0` disables the cache. |
-
-The cache lives in `$XDG_CACHE_HOME/duls/v1` (or `~/.cache/duls/v1`): 256
-shards of at most 1 MiB, so at most 256 MiB, enough for about 3.8 million
-files; a shard over its cap evicts its least recently used directories down
-to 7/8. A writer appends what each run proves while it works, and after the
-answer the run waits at most 1 s for it to finish. Its files are
-`log-NNN.log`, so it shares `duls/v1` with release v0.1.1's `shard-NNN.bin`
-files without touching them. The cache's directory moves only at a
-release; during development a stale record is a miss. A relative
-`XDG_CACHE_HOME` is ignored, as the XDG spec says.
 
 ## Development
 
